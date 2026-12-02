@@ -1,6 +1,8 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -8,12 +10,66 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-const NO_PROFILES: &str = "no profiles are registered. Use `agyswap login <name>` to get started";
+use crate::account::{Login, valid_email};
+use crate::native;
+
+const NO_PROFILES: &str =
+    "no profiles are registered. Sign in with `command agy`, then run `agyswap add`";
+
+#[derive(Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileSource {
+    #[default]
+    Isolated,
+    Linked,
+    Saved {
+        email: String,
+    },
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct Profile {
     pub name: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub source: ProfileSource,
+    #[serde(default)]
+    registration: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    auth_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_quota: Option<QuotaMeasurement>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct QuotaMeasurement {
+    pub observed_ms: u64,
+    pub remaining: f64,
+}
+
+impl Profile {
+    pub fn rotation_eligible(&self) -> bool {
+        self.enabled && self.source != ProfileSource::Linked
+    }
+
+    pub fn same_auth(&self, snapshot: &Self) -> bool {
+        self.source == snapshot.source
+            && self.registration == snapshot.registration
+            && self.auth_generation == snapshot.auth_generation
+    }
+
+    fn invalidate_quota(&mut self) -> Result<()> {
+        self.auth_generation = self
+            .auth_generation
+            .checked_add(1)
+            .context("profile sign-in generation overflow")?;
+        self.last_quota = None;
+        Ok(())
+    }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -21,7 +77,17 @@ pub struct Registry {
     active: Option<String>,
     #[serde(default)]
     selection_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    smart_auto: Option<bool>,
+    #[serde(default)]
+    smart_auto_revision: u64,
+    #[serde(default)]
+    last_registration: u64,
     profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    removed_accounts: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_accounts: BTreeMap<String, String>,
 }
 
 impl Registry {
@@ -31,6 +97,26 @@ impl Registry {
 
     pub fn active(&self) -> Option<&str> {
         self.active.as_deref()
+    }
+
+    pub fn smart_auto(&self) -> Option<bool> {
+        self.smart_auto
+    }
+
+    pub fn set_smart_auto(&mut self, enabled: bool) -> Result<bool> {
+        if self.smart_auto == Some(enabled) {
+            return Ok(false);
+        }
+        self.smart_auto_revision = self
+            .smart_auto_revision
+            .checked_add(1)
+            .context("smart auto revision overflow")?;
+        self.smart_auto = Some(enabled);
+        Ok(true)
+    }
+
+    pub fn launch_rotation_unchanged(&self, snapshot: &Registry) -> bool {
+        self.smart_auto != Some(false) && self.smart_auto_revision == snapshot.smart_auto_revision
     }
 
     pub fn require_active(&self) -> Result<&str> {
@@ -44,80 +130,97 @@ impl Registry {
             .with_context(|| format!("unknown profile {name:?}"))
     }
 
-    pub fn resolve<'a>(&'a self, name: Option<&str>) -> Result<&'a str> {
-        match name {
-            Some(name) => Ok(&self.profiles[self.index(name)?].name),
-            None => self.require_active(),
-        }
+    pub fn resolve(&self, name: Option<&str>) -> Result<&Profile> {
+        let name = match name {
+            Some(name) => name,
+            None => self.require_active()?,
+        };
+        Ok(&self.profiles[self.index(name)?])
     }
 
-    pub fn rotation_candidates(&self, current: &str) -> Result<impl Iterator<Item = &str>> {
-        let start = (self.index(current)? + 1) % self.profiles.len();
+    pub fn rotation_candidates(&self, current: &Profile) -> Result<impl Iterator<Item = &Profile>> {
+        let start = (self.index(&current.name)? + 1) % self.profiles.len();
         Ok(self
             .circular_indices(start)
             .take(self.profiles.len() - 1)
             .map(|index| &self.profiles[index])
-            .filter(|profile| profile.enabled)
-            .map(|profile| profile.name.as_str()))
+            .filter(|profile| profile.rotation_eligible()))
     }
 
-    pub fn register(&mut self, name: &str, allow_existing: bool) -> Result<bool> {
-        if self.profiles.iter().any(|profile| profile.name == name) {
-            ensure!(allow_existing, "profile {name:?} is already registered");
-            return Ok(false);
-        }
+    fn register_saved(&mut self, name: &str, email: &str) -> Result<()> {
+        self.last_registration = self
+            .last_registration
+            .checked_add(1)
+            .context("profile registration counter overflow")?;
         self.profiles.push(Profile {
             name: name.to_owned(),
             enabled: true,
+            source: ProfileSource::Saved {
+                email: email.to_owned(),
+            },
+            registration: self.last_registration,
+            auth_generation: 0,
+            last_quota: None,
         });
         if self.active.is_none() {
             self.change_selection(Some(name.to_owned()))?;
         }
+        Ok(())
+    }
+
+    pub fn select(&mut self, name: &str) -> Result<bool> {
+        self.select_index(self.index(name)?)
+    }
+
+    fn number_index(&self, number: NonZeroUsize) -> Result<usize> {
+        let index = number.get() - 1;
+        ensure!(
+            index < self.profiles.len(),
+            "profile number {number} is out of range. Use `agyswap list` to see profile numbers"
+        );
+        Ok(index)
+    }
+
+    pub fn select_number(&mut self, number: NonZeroUsize) -> Result<bool> {
+        self.select_index(self.number_index(number)?)
+    }
+
+    fn select_index(&mut self, index: usize) -> Result<bool> {
+        self.advance_selection_revision()?;
+        let name = &self.profiles[index].name;
+        if self.active.as_ref() != Some(name) {
+            self.active = Some(name.clone());
+        }
         Ok(true)
     }
 
-    pub fn select(&mut self, name: Option<&str>) -> Result<bool> {
-        let name = match name {
-            Some(name) => self.resolve(Some(name))?,
-            None => {
-                let current = self.index(self.require_active()?)?;
-                self.first_enabled((current + 1) % self.profiles.len())
-                    .map(|index| self.profiles[index].name.as_str())
-                    .context("no profiles are enabled for rotation. Use `agyswap enable <name>`")?
-            }
-        };
-        if self.active() == Some(name) {
+    pub fn can_rotate_from(&self, snapshot: &Registry, target: &Profile) -> bool {
+        self.selection_revision == snapshot.selection_revision
+            && self.active == snapshot.active
+            && self
+                .resolve(None)
+                .ok()
+                .zip(snapshot.resolve(None).ok())
+                .is_some_and(|(current, previous)| current.same_auth(previous))
+            && self
+                .resolve(Some(&target.name))
+                .is_ok_and(|profile| profile.rotation_eligible() && profile.same_auth(target))
+    }
+
+    pub fn rotate_if_selected(&mut self, snapshot: &Registry, target: &Profile) -> Result<bool> {
+        if self.active() == Some(target.name.as_str()) || !self.can_rotate_from(snapshot, target) {
             return Ok(false);
         }
-        self.change_selection(Some(name.to_owned()))?;
-        Ok(true)
+        self.select(&target.name)
     }
 
-    pub fn rotate_if_selected(&mut self, snapshot: &Registry, target: &str) -> Result<bool> {
-        if self.selection_revision != snapshot.selection_revision
-            || self.active != snapshot.active
-            || !self
-                .profiles
-                .iter()
-                .any(|profile| profile.name == target && profile.enabled)
-        {
-            return Ok(false);
+    fn remove_number(&mut self, number: NonZeroUsize) -> Result<String> {
+        let index = self.number_index(number)?;
+        let profile = self.profiles.remove(index);
+        if let ProfileSource::Saved { email } = profile.source {
+            self.removed_accounts.insert(profile.name.clone(), email);
         }
-        self.select(Some(target))
-    }
-
-    pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<bool> {
-        let index = self.index(name)?;
-        let profile = &mut self.profiles[index];
-        let changed = profile.enabled != enabled;
-        profile.enabled = enabled;
-        Ok(changed)
-    }
-
-    pub fn remove(&mut self, name: &str) -> Result<bool> {
-        let index = self.index(name)?;
-        self.profiles.remove(index);
-        if self.active() == Some(name) {
+        if self.active() == Some(&profile.name) {
             let active = if self.profiles.is_empty() {
                 None
             } else {
@@ -127,15 +230,20 @@ impl Registry {
             };
             self.change_selection(active)?;
         }
-        Ok(true)
+        Ok(profile.name)
     }
 
     fn change_selection(&mut self, active: Option<String>) -> Result<()> {
+        self.advance_selection_revision()?;
+        self.active = active;
+        Ok(())
+    }
+
+    fn advance_selection_revision(&mut self) -> Result<()> {
         self.selection_revision = self
             .selection_revision
             .checked_add(1)
             .context("profile selection revision overflow")?;
-        self.active = active;
         Ok(())
     }
 
@@ -149,7 +257,9 @@ impl Registry {
     }
 
     fn validate(&self) -> Result<()> {
-        let mut names = std::collections::HashSet::with_capacity(self.profiles.len());
+        let mut names = HashSet::with_capacity(self.profiles.len());
+        let mut saved_emails = HashSet::new();
+        let mut has_linked = false;
         for profile in &self.profiles {
             validate_name(&profile.name)?;
             ensure!(
@@ -157,10 +267,45 @@ impl Registry {
                 "duplicate profile {:?}",
                 profile.name
             );
+            match &profile.source {
+                ProfileSource::Isolated => {}
+                ProfileSource::Linked => {
+                    ensure!(!has_linked, "multiple profiles link to plain agy");
+                    has_linked = true;
+                }
+                ProfileSource::Saved { email } => {
+                    ensure!(
+                        valid_email(email) && !email.bytes().any(|byte| byte.is_ascii_uppercase()),
+                        "invalid account email for profile {:?}",
+                        profile.name
+                    );
+                    ensure!(saved_emails.insert(email), "duplicate saved account");
+                }
+            }
+            ensure!(
+                profile.registration <= self.last_registration,
+                "invalid registration for profile {:?}",
+                profile.name
+            );
+        }
+        for (name, email) in self.removed_accounts.iter().chain(&self.pending_accounts) {
+            validate_name(name)?;
+            ensure!(
+                names.insert(name.as_str()),
+                "reserved account alias {name:?} is in use"
+            );
+            ensure!(
+                valid_email(email) && !email.bytes().any(|byte| byte.is_ascii_uppercase()),
+                "invalid account email for reserved profile {name:?}"
+            );
+            ensure!(saved_emails.insert(email), "duplicate saved account");
         }
         match self.active() {
-            Some(name) => ensure!(names.contains(name), "selected profile {name:?} is missing"),
-            None => ensure!(names.is_empty(), "no profile is selected"),
+            Some(name) => ensure!(
+                self.index(name).is_ok(),
+                "selected profile {name:?} is missing"
+            ),
+            None => ensure!(self.profiles.is_empty(), "no profile is selected"),
         }
         Ok(())
     }
@@ -244,6 +389,30 @@ impl Store {
         }
     }
 
+    pub fn remember_quota(&self, measurements: &HashMap<&str, (&Profile, QuotaMeasurement)>) {
+        if measurements.is_empty() {
+            return;
+        }
+        let _ = self.try_update(|registry| {
+            let mut changed = false;
+            for profile in &mut registry.profiles {
+                let Some(&(snapshot, measurement)) = measurements.get(profile.name.as_str()) else {
+                    continue;
+                };
+                if !profile.same_auth(snapshot)
+                    || profile
+                        .last_quota
+                        .is_some_and(|last| last.observed_ms >= measurement.observed_ms)
+                {
+                    continue;
+                }
+                profile.last_quota = Some(measurement);
+                changed = true;
+            }
+            Ok(changed)
+        });
+    }
+
     fn open_lock(&self) -> Result<File> {
         private_dir(&self.root)?;
         let lock_path = self.root.join("profiles.lock");
@@ -269,30 +438,149 @@ impl Store {
         Ok(registry)
     }
 
-    pub fn register(&self, name: &str, allow_existing: bool) -> Result<()> {
-        validate_name(name)?;
-        self.update(|registry| {
-            let changed = registry.register(name, allow_existing)?;
-            self.profile_dir(name)?;
-            Ok(changed)
-        })?;
-        Ok(())
+    pub fn remove_profile(
+        &self,
+        number: NonZeroUsize,
+    ) -> Result<(String, Registry, Option<io::Error>)> {
+        let lock = self.open_lock()?;
+        lock.lock().context("locking profile registry")?;
+        let mut registry = self.read()?;
+        let name = registry.remove_number(number)?;
+        self.persist_registry(&registry)
+            .with_context(|| format!("saving registry in {}", self.root.display()))?;
+        // The rename has already changed the row numbers, even if the directory sync fails.
+        Ok((name, registry, self.sync_registry().err()))
+    }
+
+    pub fn save_account(&self) -> Result<(String, String, bool)> {
+        let lock = self.open_lock()?;
+        lock.lock().context("locking profile registry")?;
+        let mut registry = self.read()?;
+        let login = Login::capture()?;
+        let email = login.email();
+        let existing = registry.profiles.iter().position(|profile| {
+            matches!(&profile.source, ProfileSource::Saved { email: saved } if saved == email)
+        });
+        let matching = existing
+            .map(|index| registry.profiles[index].name.as_str())
+            .or_else(|| {
+                registry
+                    .removed_accounts
+                    .iter()
+                    .chain(&registry.pending_accounts)
+                    .find_map(|(name, saved)| (saved == email).then_some(name.as_str()))
+            });
+        let name = if let Some(name) = matching {
+            name.to_owned()
+        } else {
+            let name = self.next_account_name(&registry)?;
+            // Reserve the alias before any credential bytes reach its profile.
+            registry
+                .pending_accounts
+                .insert(name.clone(), email.to_owned());
+            self.write(&registry)
+                .context("reserving the saved account alias")?;
+            name
+        };
+
+        let directory = self.profile_dir(&name)?;
+        let _session_lock = native::lock_profile(&directory, &name)?;
+        let home = directory.join("home");
+        if let Some(index) = existing
+            && !matches!(login.matches_saved(&home), Ok(Some(true)))
+        {
+            // The registry maps this alias to the captured email. Invalidate
+            // measurements before changing its credentials so in-flight quota
+            // checks cannot publish results for the old grant.
+            registry.profiles[index].invalidate_quota()?;
+            self.write(&registry)
+                .context("invalidating quota for the saved sign-in")?;
+        }
+        login.install(&home)?;
+
+        let added = existing.is_none();
+        if added {
+            registry.pending_accounts.remove(&name);
+            registry.removed_accounts.remove(&name);
+            registry.register_saved(&name, email)?;
+        }
+        let legacy = registry
+            .profiles
+            .iter()
+            .position(|profile| profile.source == ProfileSource::Linked);
+        if let Some(index) = legacy {
+            let linked = registry.profiles.remove(index);
+            if registry.active() == Some(&linked.name) {
+                registry.change_selection(Some(name.clone()))?;
+            }
+            if added {
+                let saved = registry.index(&name)?;
+                registry.profiles[saved].enabled = linked.enabled;
+            }
+        }
+        if added || legacy.is_some() {
+            self.write(&registry)
+                .context("publishing the saved account profile")?;
+        }
+        Ok((name, login.into_email(), added))
+    }
+
+    fn next_account_name(&self, registry: &Registry) -> Result<String> {
+        for suffix in 1..=u64::MAX {
+            let name = format!("account-{suffix}");
+            if registry.profiles.iter().any(|profile| profile.name == name)
+                || registry.removed_accounts.contains_key(&name)
+                || registry.pending_accounts.contains_key(&name)
+            {
+                continue;
+            }
+            match fs::symlink_metadata(self.profile_path(&name)) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(name),
+                Err(error) => {
+                    return Err(error).context("checking for an existing profile directory");
+                }
+            }
+        }
+        bail!("no unused account profile name")
     }
 
     fn write(&self, registry: &Registry) -> Result<()> {
+        self.persist_registry(registry)?;
+        self.sync_registry()?;
+        Ok(())
+    }
+
+    fn persist_registry(&self, registry: &Registry) -> Result<()> {
         let mut file = NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer_pretty(&mut file, registry)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
         file.persist(self.root.join("profiles.json"))?;
-        File::open(&self.root)?.sync_all()?;
         Ok(())
     }
 
+    fn sync_registry(&self) -> io::Result<()> {
+        File::open(&self.root)?.sync_all()
+    }
+
+    pub fn linked_session_lock_path(&self) -> Result<PathBuf> {
+        private_dir(&self.root)?;
+        Ok(self.root.join("linked-session.lock"))
+    }
+
     pub fn profile_dir(&self, name: &str) -> Result<PathBuf> {
+        let directory = self.profile_path(name);
+        for path in [&self.root, &self.root.join("profiles"), &directory] {
+            private_dir(path)?;
+        }
+        Ok(directory)
+    }
+
+    fn profile_path(&self, name: &str) -> PathBuf {
         let profiles = self.root.join("profiles");
         let uppercase = name.bytes().filter(u8::is_ascii_uppercase).count();
-        let directory = if uppercase == 0 {
+        if uppercase == 0 {
             profiles.join(name)
         } else {
             // A tilde is outside the profile name alphabet, so escaping each
@@ -305,11 +593,7 @@ impl Store {
                 encoded.push(char::from(byte.to_ascii_lowercase()));
             }
             profiles.join(encoded)
-        };
-        for path in [&self.root, &profiles, &directory] {
-            private_dir(path)?;
         }
-        Ok(directory)
     }
 }
 
@@ -329,7 +613,7 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn private_dir_exists(path: &Path) -> Result<bool> {
+pub fn private_dir_exists(path: &Path) -> Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),

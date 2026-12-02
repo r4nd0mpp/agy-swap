@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,34 +16,54 @@ use rustix::process::{
     Pid, Signal, getpid, getppid, kill_process_group, set_parent_process_death_signal,
 };
 
-use crate::store::{Store, private_dir};
+use crate::account::SavedLogin;
+use crate::store::{Profile, ProfileSource, Store, private_dir};
 
-pub struct NativeCommand<'a> {
+#[derive(Debug)]
+pub enum NativeFailure {
+    Busy,
+    Timeout,
+    SavedSignIn,
+}
+
+impl std::fmt::Display for NativeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "busy with another agy invocation",
+            Self::Timeout => "agy usage timed out",
+            Self::SavedSignIn => {
+                "saved agy sign-in needs attention. Sign in with `command agy`, then run `agyswap add`"
+            }
+        })
+    }
+}
+
+impl std::error::Error for NativeFailure {}
+
+fn executable() -> OsString {
+    env::var_os("AGY_SWAP_BIN").unwrap_or_else(|| OsString::from("agy"))
+}
+
+struct NativeCommand<'a> {
     command: Command,
     name: &'a str,
 }
 
-impl NativeCommand<'_> {
-    pub fn exec(mut self) -> Result<()> {
+impl<'a> NativeCommand<'a> {
+    fn new(name: &'a str) -> Self {
+        Self {
+            command: Command::new(executable()),
+            name,
+        }
+    }
+
+    fn exec(mut self) -> Result<()> {
         let error = self.command.exec();
         Err(self.launch_error(error))
     }
 
-    pub fn status(mut self) -> Result<ExitStatus> {
-        self.command
-            .stdin(Stdio::null())
-            .status()
-            .map_err(|error| self.launch_error(error))
-    }
-
-    pub fn output(mut self) -> Result<Output> {
-        self.command
-            .output()
-            .map_err(|error| self.launch_error(error))
-    }
-
-    pub fn output_before(mut self, deadline: Instant) -> Result<Output> {
-        ensure!(Instant::now() < deadline, "agy usage timed out");
+    fn output_before(mut self, deadline: Instant) -> Result<Output> {
+        ensure!(Instant::now() < deadline, NativeFailure::Timeout);
         // Files let us wait for the child without draining pipes, including
         // when a descendant keeps a redirected stream open.
         let stdout = tempfile::tempfile().context("creating agy usage stdout capture")?;
@@ -71,29 +92,30 @@ impl NativeCommand<'_> {
         if let Ok(Some(status)) = wait {
             return Ok(Output {
                 status,
-                stdout: captured_bytes(&stdout)?,
-                stderr: captured_bytes(&stderr)?,
+                stdout: captured_bytes(&stdout, 1024 * 1024, "agy usage output exceeded 1 MiB")?,
+                stderr: captured_bytes(&stderr, 1024 * 1024, "agy usage output exceeded 1 MiB")?,
             });
         }
 
         let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
         let _ = wait_until(&mut child, Instant::now() + Duration::from_millis(100));
         wait.context("waiting for agy usage")?;
-        bail!("agy usage timed out")
+        bail!(NativeFailure::Timeout)
     }
 
     fn launch_error(&self, error: io::Error) -> anyhow::Error {
+        let program = self.command.get_program();
         if error.raw_os_error() == Some(Errno::BUSY.raw_os_error()) {
+            return anyhow!(NativeFailure::Busy).context(format!("profile {:?}", self.name));
+        }
+        if error.raw_os_error() == Some(Errno::STALE.raw_os_error()) {
             return anyhow!(
-                "profile {:?} is busy with another agy invocation",
+                "saved agy sign-in changed during launch for profile {:?}. Retry the command",
                 self.name
             );
         }
-        anyhow::Error::new(error).context(format!(
-            "launching {:?} for profile {:?}",
-            self.command.get_program(),
-            self.name
-        ))
+        anyhow::Error::new(error)
+            .context(format!("launching {program:?} for profile {:?}", self.name))
     }
 }
 
@@ -110,29 +132,88 @@ fn wait_until(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitSta
     }
 }
 
-fn captured_bytes(file: &File) -> Result<Vec<u8>> {
-    const CAPTURE_LIMIT: usize = 1024 * 1024;
+fn captured_bytes(file: &File, limit: usize, oversized: &str) -> Result<Vec<u8>> {
     // Snapshot the length so a descendant continuing to write cannot extend
     // the read. Positional reads leave its file offset alone.
     let size = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-    ensure!(size <= CAPTURE_LIMIT, "agy usage output exceeded 1 MiB");
+    ensure!(size <= limit, "{oversized}");
     let mut bytes = vec![0; size];
     file.read_exact_at(&mut bytes, 0)?;
     Ok(bytes)
 }
 
-fn command<'a>(store: &Store, name: &'a str) -> Result<NativeCommand<'a>> {
-    let program = env::var_os("AGY_SWAP_BIN").unwrap_or_else(|| OsString::from("agy"));
-    let mut command = Command::new(program);
-    let profile = store.profile_dir(name)?;
-    let lock = OpenOptions::new()
+fn command<'a>(store: &Store, profile: &'a Profile) -> Result<NativeCommand<'a>> {
+    let name = profile.name.as_str();
+    let mut native = NativeCommand::new(name);
+    let directory = match &profile.source {
+        ProfileSource::Isolated | ProfileSource::Saved { .. } => Some(store.profile_dir(name)?),
+        ProfileSource::Linked => None,
+    };
+    let lock_path = match &directory {
+        Some(directory) => directory.join("session.lock"),
+        None => store.linked_session_lock_path()?,
+    };
+    let lock = open_session_lock(&lock_path)
+        .with_context(|| format!("opening lock for profile {name:?}"))?;
+    let mut saved_login = None;
+    if let Some(directory) = directory {
+        isolate(&mut native.command, &directory, name)?;
+        if let ProfileSource::Saved { email } = &profile.source {
+            saved_login = Some(
+                SavedLogin::validate(&directory.join("home"), email)
+                    .context(NativeFailure::SavedSignIn)?,
+            );
+        }
+    }
+
+    attach_session_lock(&mut native.command, lock, saved_login);
+    Ok(native)
+}
+
+fn attach_session_lock(command: &mut Command, lock: File, saved_login: Option<SavedLogin>) {
+    // SAFETY: The hook uses async-signal-safe filesystem calls and converts
+    // raw errno values without allocating. The lock stays open through exec
+    // and belongs to agy. Its children cannot inherit the lock.
+    unsafe {
+        command.pre_exec(move || {
+            fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+                // Reserve EBUSY for contention so an exec permission error
+                // (EACCES) still gets its original diagnostic.
+                io::Error::from(match error {
+                    Errno::AGAIN | Errno::ACCESS => Errno::BUSY,
+                    error => error,
+                })
+            })?;
+            if let Some(login) = &saved_login {
+                login.check_unchanged()?;
+            }
+            fcntl_setfd(&lock, FdFlags::empty()).map_err(io::Error::from)
+        });
+    }
+}
+
+fn open_session_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(profile.join("session.lock"))
-        .with_context(|| format!("opening lock for profile {name:?}"))?;
+        .open(path)
+}
 
+pub fn lock_profile(directory: &Path, name: &str) -> Result<File> {
+    let lock = open_session_lock(&directory.join("session.lock"))
+        .with_context(|| format!("opening lock for profile {name:?}"))?;
+    match fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(lock),
+        Err(Errno::AGAIN | Errno::ACCESS) => {
+            bail!("profile {name:?} is busy with another agy invocation")
+        }
+        Err(error) => Err(error).context("locking agy profile"),
+    }
+}
+
+fn isolate(command: &mut Command, profile: &Path, name: &str) -> Result<()> {
     for (var, subdirectory) in [
         ("HOME", "home"),
         ("XDG_CONFIG_HOME", "config"),
@@ -165,36 +246,26 @@ fn command<'a>(store: &Store, name: &'a str) -> Result<NativeCommand<'a>> {
     ] {
         command.env_remove(var);
     }
-    // SAFETY: The hook calls only async-signal-safe fcntl operations and
-    // converts raw errno values without allocating. The File stays open until
-    // exec. The resulting lock belongs to agy and its children cannot inherit it.
-    unsafe {
-        command.pre_exec(move || {
-            fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
-                // Reserve EBUSY for contention so an exec permission error
-                // (EACCES) still gets its original diagnostic.
-                io::Error::from(match error {
-                    Errno::AGAIN | Errno::ACCESS => Errno::BUSY,
-                    error => error,
-                })
-            })?;
-            fcntl_setfd(&lock, FdFlags::empty()).map_err(io::Error::from)
-        });
-    }
-    Ok(NativeCommand { command, name })
+    Ok(())
 }
 
-pub fn run(store: &Store, name: &str, args: Vec<OsString>) -> Result<()> {
-    let mut native = command(store, name)?;
+pub fn run(store: &Store, profile: &Profile, args: Vec<OsString>) -> Result<()> {
+    let mut native = command(store, profile)?;
     native.command.args(args);
     native.exec()
 }
 
-pub fn usage<'a>(store: &Store, name: &'a str, json: bool) -> Result<NativeCommand<'a>> {
-    let mut native = command(store, name)?;
-    native.command.arg("usage");
-    if json {
-        native.command.arg("--json");
-    }
-    Ok(native)
+pub fn run_plain(store: &Store, args: Vec<OsString>) -> Result<()> {
+    let lock = open_session_lock(&store.linked_session_lock_path()?)
+        .context("opening session lock for plain agy")?;
+    let mut native = NativeCommand::new("plain agy");
+    attach_session_lock(&mut native.command, lock, None);
+    native.command.args(args);
+    native.exec()
+}
+
+pub fn usage_before(store: &Store, profile: &Profile, deadline: Instant) -> Result<Output> {
+    let mut native = command(store, profile)?;
+    native.command.args(["usage", "--json"]);
+    native.output_before(deadline)
 }

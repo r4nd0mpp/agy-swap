@@ -9,8 +9,12 @@ repository = "https://github.com/r4nd0mpp/agy-swap"
 
 [dependencies]
 anyhow = "1.0"
+async-io = "2"
 clap = { version = "4.5", features = ["derive"] }
+futures-lite = "2"
 rustix = { version = "1.1", features = ["fs", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.20"
+time = { version = "0.3", features = ["local-offset", "parsing"] }
+zbus = "5.13"

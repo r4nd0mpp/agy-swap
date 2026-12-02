@@ -1,177 +1,147 @@
+mod account;
+mod keyring;
 mod native;
 mod quota;
 mod store;
 
 use std::ffi::OsString;
+use std::num::NonZeroUsize;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, value_parser};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
 use crate::store::Store;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, disable_help_subcommand = true)]
 struct Cli {
-    /// Skip automatic quota checks before a default launch.
-    #[arg(long, global = true)]
-    no_auto: bool,
-
     #[command(subcommand)]
     command: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
-    /// Register a profile.
-    Add { name: String },
-    /// Open agy to sign in interactively, registering the profile if needed.
-    Login { name: String },
-    /// List registered profiles and their rotation state.
+    /// Save or refresh the current native agy sign-in.
+    Add,
+    /// Select a profile by its number in `agyswap list`.
+    ///
+    /// Open the selected profile with `agy` after running `install.sh`.
+    Use {
+        #[arg(value_parser = parse_profile_number, allow_negative_numbers = true)]
+        number: NonZeroUsize,
+    },
+    /// Select a profile by its number in `agyswap list`.
+    ///
+    /// Open the selected profile with `agy` after running `install.sh`.
+    Switch {
+        #[arg(value_parser = parse_profile_number, allow_negative_numbers = true)]
+        number: NonZeroUsize,
+    },
+    /// List profiles, their account and rotation status, and quota.
     List,
-    /// Show the profile selected for future launches.
-    Status,
-    /// Select a profile or rotate to the next enabled profile.
-    Switch { name: Option<String> },
-    /// Launch agy as the named or selected profile.
-    Run {
-        name: Option<String>,
+    /// Unregister a profile by list number and keep its local data.
+    Rm {
+        #[arg(value_parser = parse_profile_number, allow_negative_numbers = true)]
+        number: NonZeroUsize,
+    },
+    /// Configure launch-time rotation or select the profile with the most usable quota.
+    Smart {
+        #[command(subcommand)]
+        action: SmartAction,
+    },
+    #[command(hide = true)]
+    ShellLaunch {
         #[arg(last = true, value_name = "AGY_ARGS")]
         args: Vec<OsString>,
     },
-    /// Unregister a profile and preserve its local data.
-    Remove { name: String },
-    /// Include a profile in rotation.
-    Enable { name: String },
-    /// Exclude a profile from rotation.
-    Disable { name: String },
-    /// Show official agy quota for the named or selected profile.
-    Usage {
-        name: Option<String>,
-        #[arg(long)]
-        json: bool,
-    },
-    /// Display official agy quota for every registered profile.
-    Watch {
-        #[arg(long, value_name = "SECONDS", default_value_t = 300, value_parser = value_parser!(u64).range(1..))]
-        interval: u64,
-        #[arg(long)]
-        once: bool,
-    },
-    /// Select a healthier profile when the selected profile reaches its quota threshold.
+}
+
+#[derive(Subcommand)]
+enum SmartAction {
+    /// Enable launch-time rotation, or disable it with `off`.
     Auto {
-        #[arg(long, value_name = "USED_PERCENT", default_value_t = quota::DEFAULT_THRESHOLD, value_parser = parse_threshold)]
-        threshold: f64,
-        #[arg(long, value_name = "SECONDS", default_value_t = 300, value_parser = value_parser!(u64).range(1..))]
-        interval: u64,
-        #[arg(long)]
-        once: bool,
-        #[arg(long)]
-        dry_run: bool,
+        #[arg(value_enum, value_name = "OFF")]
+        mode: Option<SmartAutoMode>,
     },
+    /// Select the enabled profile with the most usable quota now.
+    Switch,
 }
 
-fn parse_threshold(value: &str) -> Result<f64, &'static str> {
-    match value.parse::<f64>() {
-        Ok(percent) if percent > 0.0 && percent <= 100.0 => Ok(percent),
-        _ => Err("expected a percentage greater than 0 and at most 100"),
-    }
+#[derive(Clone, ValueEnum)]
+enum SmartAutoMode {
+    Off,
 }
 
-fn run(store: &Store, name: Option<&str>, no_auto: bool, args: Vec<OsString>) -> Result<()> {
-    let registry = if name.is_none() && !no_auto {
-        quota::preflight(store)?
-    } else {
-        store.read()?
-    };
-    native::run(store, registry.resolve(name)?, args)
+fn parse_profile_number(value: &str) -> Result<NonZeroUsize, &'static str> {
+    value
+        .parse()
+        .map_err(|_| "expected a positive integer. Use `agyswap list` to see profile numbers")
+}
+
+fn report_selection(name: &str) {
+    println!("Selected profile: {name}");
 }
 
 fn execute(cli: Cli) -> Result<ExitCode> {
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        return Ok(ExitCode::SUCCESS);
+    };
     let store = Store::from_env()?;
-    match cli.command {
-        None => run(&store, None, cli.no_auto, Vec::new())?,
-        Some(Action::Add { name }) => {
-            store.register(&name, false)?;
-            println!("Registered profile {name:?}.");
-        }
-        Some(Action::Login { name }) => {
-            store.register(&name, true)?;
-            native::run(&store, &name, Vec::new())?;
-        }
-        Some(Action::List) => {
-            let registry = store.read()?;
-            if registry.profiles().is_empty() {
-                println!("No profiles are registered. Use `agyswap login <name>` to get started.");
-            }
-            for profile in registry.profiles() {
-                let selected = if registry.active() == Some(profile.name.as_str()) {
-                    "*"
-                } else {
-                    " "
-                };
-                let rotation = if profile.enabled {
-                    "enabled"
-                } else {
-                    "disabled"
-                };
-                println!("{selected} {}\t{rotation}", profile.name);
-            }
-        }
-        Some(Action::Status) => {
-            if let Some(name) = store.read()?.active() {
-                println!("Selected profile: {name}");
+    match command {
+        Action::Add => {
+            let (name, email, added) = store.save_account()?;
+            if added {
+                println!("Saved {email} as profile {name:?}.");
             } else {
-                println!("No profile is selected. Use `agyswap login <name>` to get started.");
+                println!("Refreshed {email} in profile {name:?}.");
             }
         }
-        Some(Action::Switch { name }) => {
-            let registry = store.update(|registry| registry.select(name.as_deref()))?;
-            println!("Selected profile: {}", registry.require_active()?);
+        Action::List => quota::list(&store)?,
+        Action::Use { number } | Action::Switch { number } => {
+            let registry = store.update(|registry| registry.select_number(number))?;
+            report_selection(registry.require_active()?);
         }
-        Some(Action::Run { name, args }) => {
-            run(&store, name.as_deref(), cli.no_auto, args)?;
+        Action::ShellLaunch { args } => {
+            let registry = store.read()?;
+            let registry = if registry.active().is_some() && registry.smart_auto() == Some(true) {
+                quota::preflight(&store, registry)?
+            } else {
+                registry
+            };
+            if let Some(name) = registry.active() {
+                native::run(&store, registry.resolve(Some(name))?, args)?;
+            } else {
+                native::run_plain(&store, args)?;
+            }
         }
-        Some(Action::Remove { name }) => {
-            let registry = store.update(|registry| registry.remove(&name))?;
+        Action::Rm { number } => {
+            let (name, registry, sync_error) = store.remove_profile(number)?;
             println!("Unregistered profile {name:?}. Its local data was kept.");
             if let Some(selected) = registry.active() {
-                println!("Selected profile: {selected}");
+                report_selection(selected);
             } else {
                 println!("No profile is selected.");
             }
+            if let Some(error) = sync_error {
+                eprintln!(
+                    "agyswap: warning: the profile was removed, but syncing the registry directory failed ({error}). Run `agyswap list` before retrying `rm` because row numbers changed."
+                );
+            }
         }
-        Some(Action::Enable { name }) => {
-            store.update(|registry| registry.set_enabled(&name, true))?;
-            println!("Enabled rotation for profile {name:?}.");
-        }
-        Some(Action::Disable { name }) => {
-            store.update(|registry| registry.set_enabled(&name, false))?;
-            println!("Disabled rotation for profile {name:?}.");
-        }
-        Some(Action::Usage { name, json }) => {
-            let registry = store.read()?;
-            let name = registry.resolve(name.as_deref())?;
-            native::usage(&store, name, json)?.exec()?;
-        }
-        Some(Action::Watch { interval, once }) => {
-            return quota::watch(&store, Duration::from_secs(interval), once);
-        }
-        Some(Action::Auto {
-            threshold,
-            interval,
-            once,
-            dry_run,
-        }) => {
-            quota::rotate(
-                &store,
-                threshold,
-                Duration::from_secs(interval),
-                once,
-                dry_run,
-            )?;
-        }
+        Action::Smart { action } => match action {
+            SmartAction::Auto { mode } => {
+                let enabled = mode.is_none();
+                store.update(|registry| registry.set_smart_auto(enabled))?;
+                if enabled {
+                    println!("Automatic profile rotation at launch is on.");
+                } else {
+                    println!("Automatic profile rotation at launch is off.");
+                }
+            }
+            SmartAction::Switch => quota::smart_switch(&store)?,
+        },
     }
     Ok(ExitCode::SUCCESS)
 }
