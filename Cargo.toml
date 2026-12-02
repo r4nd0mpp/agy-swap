@@ -1,0 +1,16 @@
+[package]
+name = "agyswap"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Run Google Antigravity CLI with separate Linux account profiles"
+readme = "README.md"
+repository = "https://github.com/r4nd0mpp/agy-swap"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
