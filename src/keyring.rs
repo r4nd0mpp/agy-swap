@@ -26,6 +26,7 @@ const ITEM: &str = "org.freedesktop.Secret.Item";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const LOGIN_COLLECTION: &str = "/org/freedesktop/secrets/collection/login";
 const UNREADABLE: &str = "could not read the desktop keyring. Unlock it or restore Secret Service access, then retry `agyswap add`";
+const UNIX_REQUIRED: &str = "desktop keyring import requires a Unix D-Bus session socket. Set DBUS_SESSION_BUS_ADDRESS to a single Unix socket address or run `agyswap add` from your local desktop session";
 
 pub fn login() -> Result<Option<Vec<u8>>> {
     future::block_on(future::race(lookup(), async {
@@ -38,9 +39,7 @@ pub fn login() -> Result<Option<Vec<u8>>> {
 
 fn session_address(explicit: Option<&OsStr>, runtime: &Path) -> Result<Option<Address>> {
     let mut record;
-    let address = if let Some(explicit) =
-        explicit.filter(|address| !address.is_empty() && *address != OsStr::new("autolaunch:"))
-    {
+    let address = if let Some(explicit) = explicit.filter(|address| !address.is_empty()) {
         explicit.to_str().ok_or_else(|| anyhow!("{UNREADABLE}"))?
     } else {
         let socket = runtime.join("bus");
@@ -77,14 +76,15 @@ fn session_address(explicit: Option<&OsStr>, runtime: &Path) -> Result<Option<Ad
         };
         address.trim_end_matches(['\r', '\n'])
     };
-    if address.is_empty() || address == "autolaunch:" {
+    if address.is_empty() {
         return Ok(None);
     }
-    let address: Address = address.parse().map_err(|_| anyhow!("{UNREADABLE}"))?;
-    // Use an existing bus without invoking a launcher through a transport.
+    // zbus parses one address and can consume a list separator as part of its path.
+    ensure!(!address.contains(';'), "{UNIX_REQUIRED}");
+    let address: Address = address.parse().map_err(|_| anyhow!("{UNIX_REQUIRED}"))?;
     ensure!(
-        matches!(address.transport(), Transport::Unix(_) | Transport::Tcp(_)),
-        "{UNREADABLE}"
+        matches!(address.transport(), Transport::Unix(_)),
+        "{UNIX_REQUIRED}"
     );
     Ok(Some(address))
 }
@@ -263,7 +263,7 @@ mod tests {
             format!("DBUS_SESSION_BUS_ADDRESS={expected}\r\n"),
         )
         .unwrap();
-        for explicit in [None, Some(OsStr::new("")), Some(OsStr::new("autolaunch:"))] {
+        for explicit in [None, Some(OsStr::new(""))] {
             assert_eq!(
                 session_address(explicit, runtime)
                     .unwrap()
@@ -288,6 +288,39 @@ mod tests {
                 .to_string(),
             explicit
         );
-        assert!(session_address(Some(OsStr::new("unixexec:path=/bin/false")), runtime).is_err());
+
+        let escaped = "unix:path=/fixture/semicolon%3bpath";
+        let address = session_address(Some(OsStr::new(escaped)), runtime)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(address.transport(), Transport::Unix(_)));
+    }
+
+    #[test]
+    fn rejects_non_unix_transports_and_address_lists() {
+        let runtime = tempfile::tempdir().unwrap();
+        let runtime = runtime.path();
+        let rejected_addresses = [
+            "tcp:host=127.0.0.1,port=12345",
+            "unixexec:path=/bin/false",
+            "autolaunch:",
+            "unix:path=/fixture/missing;tcp:host=127.0.0.1,port=12345",
+            "unix:path=/fixture/missing;unix:path=/fixture/other",
+        ];
+        for address in rejected_addresses {
+            fs::write(
+                runtime.join("dbus-session"),
+                format!("DBUS_SESSION_BUS_ADDRESS={address}\n"),
+            )
+            .unwrap();
+            let rejected = session_address(None, runtime).unwrap_err();
+            assert_eq!(rejected.to_string(), UNIX_REQUIRED);
+        }
+
+        let _listener = UnixListener::bind(runtime.join("bus")).unwrap();
+        for address in rejected_addresses {
+            let rejected = session_address(Some(OsStr::new(address)), runtime).unwrap_err();
+            assert_eq!(rejected.to_string(), UNIX_REQUIRED);
+        }
     }
 }

@@ -43,27 +43,10 @@ if [ -z "$rc_dir" ]; then
     exit 0
 fi
 
-enable_shell_integration() {
-    if [ -e "$1" ] || [ -L "$1" ]; then
-        [ -f "$1" ] || return 1
-        rc_markers=$(awk '
-            $0 == "# >>> agyswap shell integration >>>" { opens++; opening = NR }
-            $0 == "# <<< agyswap shell integration <<<" { closes++; closing = NR }
-            END {
-                if (!opens && !closes) print "absent"
-                else if (opens == 1 && closes == 1 && opening < closing) print "complete"
-                else print "invalid"
-            }
-        ' < "$1") || return 1
-        case "$rc_markers" in
-            complete) return 0 ;;
-            invalid) return 2 ;;
-        esac
-    fi
-
-    cat >> "$1" <<'EOF' || return 1
-
+shell_integration() {
+    cat <<'EOF'
 # >>> agyswap shell integration >>>
+\builtin unalias 'agy' 2>/dev/null || :
 function agy {
     case "${1-}" in
         install|update) command agy "$@"; return ;;
@@ -83,6 +66,70 @@ function agy {
 # <<< agyswap shell integration <<<
 EOF
 }
+
+resolve_shell_rc() {
+    # Keep trailing newlines in the path through command substitution.
+    readlink -fn -- "$1" && printf .
+}
+
+enable_shell_integration() (
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        set -C
+        shell_integration > "$1"
+        exit
+    fi
+
+    rc_id=$(stat -c '%d:%i' -- "$1") || exit 1
+    resolved=$(resolve_shell_rc "$1") || exit 1
+    target=${resolved%.}
+    [ -f "$target" ] || exit 1
+    target_id=$(stat -c '%d:%i' -- "$target") || exit 1
+    scratch=$(mktemp -d -- "${target%/*}/.agyswap.XXXXXX") || exit 1
+    snapshot=$scratch/original
+    replacement=$scratch/replacement
+    trap 'rm -f -- "$snapshot" "$replacement"; rmdir -- "$scratch"' 0
+    trap 'exit 1' HUP INT TERM
+    cat -- "$target" > "$snapshot" || exit 1
+
+    rc_markers=$(awk '
+        $0 == "# >>> agyswap shell integration >>>" { opens++; opening = NR }
+        $0 == "# <<< agyswap shell integration <<<" { closes++; closing = NR }
+        END {
+            if (!opens && !closes) print "absent"
+            else if (opens == 1 && closes == 1 && opening < closing) print opening ":" closing
+            else print "invalid"
+        }
+    ' < "$snapshot") || exit 1
+    case "$rc_markers" in
+        invalid) exit 2 ;;
+        absent) cat -- "$snapshot" > "$replacement" || exit 1 ;;
+        *:*)
+            opening=${rc_markers%:*}
+            closing=${rc_markers#*:}
+            {
+                head -n "$((opening - 1))" -- "$snapshot" &&
+                    tail -n "+$((closing + 1))" -- "$snapshot"
+            } > "$replacement" || exit 1
+            ;;
+    esac
+    if [ -n "$(tail -c 1 -- "$replacement")" ]; then
+        printf '\n' >> "$replacement" || exit 1
+    fi
+    shell_integration >> "$replacement" || exit 1
+    if cmp -s -- "$snapshot" "$replacement"; then
+        exit 0
+    fi
+
+    # Some cp implementations preserve ACLs only when xattrs are requested.
+    (exec cp --attributes-only --preserve=mode,ownership,xattr -- "$target" "$replacement") || exit 1
+    target_attributes=$(stat -c '%u:%g:%a' -- "$target") || exit 1
+    [ "$(stat -c '%u:%g:%a' -- "$replacement")" = "$target_attributes" ] &&
+        [ "$(resolve_shell_rc "$1")" = "$resolved" ] &&
+        [ "$(stat -c '%d:%i' -- "$1")" = "$rc_id" ] &&
+        [ "$(stat -c '%d:%i' -- "$target")" = "$target_id" ] &&
+        cmp -s -- "$snapshot" "$target" &&
+        mv -fT -- "$replacement" "$target"
+)
 
 shell_rc=$rc_dir/$rc_name
 if enable_shell_integration "$shell_rc"; then

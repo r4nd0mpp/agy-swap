@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -156,7 +157,7 @@ fn searches_only_the_native_collection_and_uses_fallback_only_when_absent() {
         .read_line(&mut address)
         .unwrap();
     let address = address.trim();
-    assert!(!address.is_empty());
+    assert!(address.starts_with("unix:"), "{address}");
     let native_dir = root.join(".gemini/antigravity-cli");
     fs::create_dir_all(&native_dir).unwrap();
     fs::write(native_dir.join("antigravity-oauth-token"), FALLBACK_RECORD).unwrap();
@@ -225,4 +226,48 @@ fn searches_only_the_native_collection_and_uses_fallback_only_when_absent() {
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
+}
+
+#[test]
+fn rejects_tcp_and_address_lists_before_connecting_or_reading_the_file_fallback() {
+    let test = tempfile::tempdir().unwrap();
+    let root = test.path();
+    let native_dir = root.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&native_dir).unwrap();
+    fs::write(native_dir.join("antigravity-oauth-token"), FALLBACK_RECORD).unwrap();
+    let store = root.join("profiles-store");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = format!(
+        "tcp:host=127.0.0.1,port={}",
+        listener.local_addr().unwrap().port()
+    );
+    let missing = root.join("missing-bus");
+    let address_list = format!("unix:path={};{address}", missing.display());
+    for rejected in [&address, &address_list] {
+        let output = Command::new(env!("CARGO_BIN_EXE_agyswap"))
+            .env("DBUS_SESSION_BUS_ADDRESS", rejected)
+            .env("HOME", root)
+            .env("AGY_SWAP_HOME", &store)
+            .arg("add")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("requires a Unix D-Bus session socket"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("DBUS_SESSION_BUS_ADDRESS"), "{stderr}");
+        assert!(!stderr.contains(rejected.as_str()), "{stderr}");
+        assert!(!store.join("profiles.json").exists());
+        assert!(!store.join("profiles").exists());
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

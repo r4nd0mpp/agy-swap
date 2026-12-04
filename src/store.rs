@@ -16,6 +16,12 @@ use crate::native;
 const NO_PROFILES: &str =
     "no profiles are registered. Sign in with `command agy`, then run `agyswap add`";
 
+pub enum SaveOutcome {
+    Added,
+    Refreshed,
+    Reenabled,
+}
+
 #[derive(Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileSource {
@@ -185,6 +191,10 @@ impl Registry {
         self.select_index(self.number_index(number)?)
     }
 
+    pub fn profile_at(&self, number: NonZeroUsize) -> Result<&Profile> {
+        Ok(&self.profiles[self.number_index(number)?])
+    }
+
     fn select_index(&mut self, index: usize) -> Result<bool> {
         self.advance_selection_revision()?;
         let name = &self.profiles[index].name;
@@ -214,8 +224,7 @@ impl Registry {
         self.select(&target.name)
     }
 
-    fn remove_number(&mut self, number: NonZeroUsize) -> Result<String> {
-        let index = self.number_index(number)?;
+    fn remove_at(&mut self, index: usize) -> Result<String> {
         let profile = self.profiles.remove(index);
         if let ProfileSource::Saved { email } = profile.source {
             self.removed_accounts.insert(profile.name.clone(), email);
@@ -441,18 +450,33 @@ impl Store {
     pub fn remove_profile(
         &self,
         number: NonZeroUsize,
+        target: &Profile,
     ) -> Result<(String, Registry, Option<io::Error>)> {
         let lock = self.open_lock()?;
         lock.lock().context("locking profile registry")?;
         let mut registry = self.read()?;
-        let name = registry.remove_number(number)?;
+        let index = registry
+            .number_index(number)
+            .ok()
+            .filter(|&index| {
+                let profile = &registry.profiles[index];
+                profile.name == target.name
+                    && profile.source == target.source
+                    && profile.registration == target.registration
+            })
+            .with_context(|| {
+                format!(
+                    "profile number {number} changed while awaiting confirmation. Use `agyswap list` and retry"
+                )
+            })?;
+        let name = registry.remove_at(index)?;
         self.persist_registry(&registry)
             .with_context(|| format!("saving registry in {}", self.root.display()))?;
         // The rename has already changed the row numbers, even if the directory sync fails.
         Ok((name, registry, self.sync_registry().err()))
     }
 
-    pub fn save_account(&self) -> Result<(String, String, bool)> {
+    pub fn save_account(&self) -> Result<(String, String, SaveOutcome)> {
         let lock = self.open_lock()?;
         lock.lock().context("locking profile registry")?;
         let mut registry = self.read()?;
@@ -498,12 +522,20 @@ impl Store {
         }
         login.install(&home)?;
 
-        let added = existing.is_none();
-        if added {
+        let outcome = if let Some(index) = existing {
+            let profile = &mut registry.profiles[index];
+            if profile.enabled {
+                SaveOutcome::Refreshed
+            } else {
+                profile.enabled = true;
+                SaveOutcome::Reenabled
+            }
+        } else {
             registry.pending_accounts.remove(&name);
             registry.removed_accounts.remove(&name);
             registry.register_saved(&name, email)?;
-        }
+            SaveOutcome::Added
+        };
         let legacy = registry
             .profiles
             .iter()
@@ -513,16 +545,16 @@ impl Store {
             if registry.active() == Some(&linked.name) {
                 registry.change_selection(Some(name.clone()))?;
             }
-            if added {
+            if matches!(outcome, SaveOutcome::Added) {
                 let saved = registry.index(&name)?;
                 registry.profiles[saved].enabled = linked.enabled;
             }
         }
-        if added || legacy.is_some() {
+        if !matches!(outcome, SaveOutcome::Refreshed) || legacy.is_some() {
             self.write(&registry)
                 .context("publishing the saved account profile")?;
         }
-        Ok((name, login.into_email(), added))
+        Ok((name, login.into_email(), outcome))
     }
 
     fn next_account_name(&self, registry: &Registry) -> Result<String> {

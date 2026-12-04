@@ -1,11 +1,11 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,6 +102,31 @@ impl Fixture {
 
     fn success(&self, args: &[&str]) -> String {
         success(self.command().args(args).output().unwrap())
+    }
+
+    fn start_remove(&self, number: &str) -> Child {
+        self.command()
+            .args(["rm", number])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn confirm_remove(&self, number: &str, input: &str) -> Output {
+        let mut child = self.start_remove(number);
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn remove(&self, number: &str, alias: &str) -> String {
+        success(self.confirm_remove(number, &format!("{alias}\n")))
     }
 }
 
@@ -224,7 +249,7 @@ fn use_selects_current_list_position_for_future_launches() {
         }
     }
 
-    test.success(&["rm", "1"]);
+    test.remove("1", "2");
     test.assert_active("beta");
     assert_eq!(test.success(&["use", "2"]), "Selected profile: alpha\n");
 }
@@ -235,23 +260,97 @@ fn removing_active_rows_falls_back_to_enabled_then_disabled_then_plain() {
     test.seed_legacy(&["alpha", "disabled", "beta", "gamma"], &["disabled"]);
     test.success(&["use", "4"]);
     assert_eq!(
-        test.success(&["rm", "4"]),
+        test.remove("4", "gamma"),
         "Unregistered profile \"gamma\". Its local data was kept.\nSelected profile: alpha\n"
     );
-    test.success(&["rm", "1"]);
+    test.remove("1", "alpha");
     test.assert_active("beta");
     assert!(test.success(&["list"]).contains("2: beta (active)"));
-    test.success(&["rm", "2"]);
+    test.remove("2", "beta");
     test.assert_active("disabled");
     assert!(
         test.success(&["list"])
             .contains("1: disabled (active) (disabled)")
     );
     assert!(
-        test.success(&["rm", "1"])
+        test.remove("1", "disabled")
             .contains("No profile is selected.")
     );
     assert_eq!(test.success(&["shell-launch", "--"]), "session plain\n");
+}
+
+#[test]
+fn remove_requires_the_exact_alias_and_shows_the_resolved_account() {
+    let test = Fixture::new();
+    write_login(&test.plain_login_file(), "alice@example.invalid", "fixture");
+    test.success(&["add"]);
+    let registry = test.store().join("profiles.json");
+    let before = fs::read(&registry).unwrap();
+
+    for input in ["", "\n", "1\n", "other\n", "account-1 \n"] {
+        let output = test.confirm_remove("1", input);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(concat!(
+            "Unregister profile 1 (account-1, alice@example.invalid)? ",
+            "Type the alias \"account-1\" to confirm:"
+        )));
+        assert!(stderr.contains("profile alias did not match. Removal cancelled"));
+        assert_eq!(fs::read(&registry).unwrap(), before);
+        assert!(test.saved_login_file("account-1").exists());
+    }
+}
+
+#[test]
+fn remove_while_waiting_rejects_a_shifted_row_or_a_recreated_registration() {
+    for recreate in [false, true] {
+        let test = Fixture::new();
+        let plain = test.plain_login_file();
+        write_login(&plain, "alice@example.invalid", "fixture-alice");
+        test.success(&["add"]);
+        if !recreate {
+            write_login(&plain, "bob@example.invalid", "fixture-bob");
+            test.success(&["add"]);
+        }
+
+        let mut pending = test.start_remove("1");
+        let mut stderr = BufReader::new(pending.stderr.take().unwrap());
+        let mut diagnostic = String::new();
+        stderr.read_line(&mut diagnostic).unwrap();
+        assert!(diagnostic.contains("Unregister profile 1 (account-1, alice@example.invalid)"));
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(test.store().join("profiles.lock"))
+            .unwrap();
+        lock.try_lock().expect("confirmation held the write lock");
+        drop(lock);
+        test.remove("1", "account-1");
+        if recreate {
+            test.success(&["add"]);
+        }
+        let before = test.registry();
+        assert_eq!(
+            before["profiles"][0]["name"],
+            if recreate { "account-1" } else { "account-2" }
+        );
+
+        pending
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"account-1\n")
+            .unwrap();
+        stderr.read_to_string(&mut diagnostic).unwrap();
+        let output = pending.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(diagnostic.contains("profile number 1 changed while awaiting confirmation"));
+        assert!(diagnostic.contains("agyswap list"));
+        assert_eq!(test.registry(), before);
+    }
 }
 
 #[test]
@@ -262,10 +361,9 @@ fn remove_reports_committed_rows_when_registry_directory_cannot_be_synced() {
     fs::set_permissions(&store, fs::Permissions::from_mode(0o300)).unwrap();
     // Privileged test runners can still open a directory without read permission.
     let can_open_directory = fs::File::open(&store).is_ok();
-    let removed = test.command().args(["rm", "1"]).output();
+    let removed = test.confirm_remove("1", "alpha\n");
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let removed = removed.unwrap();
     if !can_open_directory {
         let warning = String::from_utf8_lossy(&removed.stderr);
         assert!(
@@ -306,7 +404,7 @@ fn plain_fallback_respects_a_running_legacy_linked_session() {
         .unwrap();
     assert_eq!(ready, "ready\n");
 
-    test.success(&["rm", "1"]);
+    test.remove("1", "default");
     let busy = test.command().args(["shell-launch", "--"]).output();
     drop(linked.stdin.take());
     assert!(linked.wait().unwrap().success());
@@ -875,7 +973,7 @@ fn bare_add_saves_distinct_sign_ins_and_refreshes_the_same_email() {
     assert!(mismatched.contains("Last seen: 90.0% remaining"));
     assert_eq!(test.take_native_calls(), "usage account-2\n");
 
-    test.success(&["rm", "1"]);
+    test.remove("1", "account-1");
     let list = test.success(&["list"]);
     assert!(!list.contains("alice@example.invalid"));
     assert!(list.contains("1: bob@example.invalid [account-2] (active)"));
@@ -1160,6 +1258,32 @@ fn legacy_link_uses_plain_environment_until_successful_migration() {
 }
 
 #[test]
+fn adding_a_matching_saved_account_reenables_it_and_keeps_legacy_isolated_opt_outs() {
+    let test = Fixture::new();
+    test.seed_legacy(&["isolated"], &["isolated"]);
+    fs::write(
+        test.store().join("profiles.json"),
+        r#"{"active":"isolated","profiles":[{"name":"isolated","enabled":false},{"name":"linked","enabled":false,"source":"linked"}]}"#,
+    )
+    .unwrap();
+    let original = write_login(&test.plain_login_file(), "alice@example.invalid", "fixture");
+    test.success(&["add"]);
+    let before = test.registry();
+    assert_eq!(before["profiles"][1]["enabled"], false);
+    assert_eq!(
+        test.success(&["add"]),
+        "Refreshed alice@example.invalid in profile \"account-1\" and enabled it for rotation.\n"
+    );
+    let mut expected = before;
+    expected["profiles"][1]["enabled"] = true.into();
+    assert_eq!(test.registry(), expected);
+    assert_eq!(
+        fs::read(test.saved_login_file("account-1")).unwrap(),
+        original
+    );
+}
+
+#[test]
 fn refreshing_a_saved_account_respects_its_native_session_lock() {
     let test = Fixture::new();
     let plain = test.plain_login_file();
@@ -1212,7 +1336,7 @@ fn smart_switch_rejects_quota_from_a_replaced_registration() {
     let scan = test
         .command()
         .args(["smart", "switch"])
-        .env("REREGISTER_DURING_QUOTA", "account-2:2")
+        .env("REREGISTER_DURING_QUOTA", "account-2:2:account-1")
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&scan.stderr).contains("skipped selection"));
@@ -1567,11 +1691,12 @@ case "$1" in
         fi
         [ "$2" = --json ] || exit 48
         case "$REMOVE_DURING_QUOTA" in
-            "$profile:"*) AGY_SWAP_HOME=$TEST_STORE "$TEST_SWAP" rm "${REMOVE_DURING_QUOTA#*:}" >/dev/null || exit 48 ;;
+            "$profile:"*) printf '%s\n' "$profile" | AGY_SWAP_HOME=$TEST_STORE "$TEST_SWAP" rm "${REMOVE_DURING_QUOTA#*:}" >/dev/null || exit 48 ;;
         esac
         case "$REREGISTER_DURING_QUOTA" in
             "$profile:"*)
-                AGY_SWAP_HOME=$TEST_STORE "$TEST_SWAP" rm "${REREGISTER_DURING_QUOTA#*:}" >/dev/null || exit 48
+                target=${REREGISTER_DURING_QUOTA#*:}
+                printf '%s\n' "${target#*:}" | AGY_SWAP_HOME=$TEST_STORE "$TEST_SWAP" rm "${target%%:*}" >/dev/null || exit 48
                 HOME=$TEST_PLAIN_HOME DBUS_SESSION_BUS_ADDRESS=$TEST_PLAIN_BUS AGY_SWAP_HOME=$TEST_STORE "$TEST_SWAP" add >/dev/null || exit 48
                 ;;
         esac

@@ -5,13 +5,14 @@ mod quota;
 mod store;
 
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 
-use crate::store::Store;
+use crate::store::{Profile, ProfileSource, SaveOutcome, Store};
 
 #[derive(Parser)]
 #[command(version, about, disable_help_subcommand = true)]
@@ -41,6 +42,8 @@ enum Action {
     /// List profiles, their account and rotation status, and quota.
     List,
     /// Unregister a profile by list number and keep its local data.
+    ///
+    /// Type the displayed profile alias on stdin to confirm.
     Rm {
         #[arg(value_parser = parse_profile_number, allow_negative_numbers = true)]
         number: NonZeroUsize,
@@ -83,6 +86,32 @@ fn report_selection(name: &str) {
     println!("Selected profile: {name}");
 }
 
+fn confirm_removal(number: NonZeroUsize, profile: &Profile) -> Result<()> {
+    {
+        let mut stderr = io::stderr().lock();
+        let alias = &profile.name;
+        write!(stderr, "Unregister profile {number} ({alias}")?;
+        if let ProfileSource::Saved { email } = &profile.source {
+            write!(stderr, ", {email}")?;
+        }
+        writeln!(stderr, ")? Type the alias {alias:?} to confirm:")?;
+        stderr.flush()?;
+    }
+    let mut confirmation = String::new();
+    io::stdin()
+        .read_line(&mut confirmation)
+        .context("reading profile alias confirmation")?;
+    let alias = confirmation
+        .strip_suffix("\r\n")
+        .or_else(|| confirmation.strip_suffix('\n'))
+        .unwrap_or(&confirmation);
+    ensure!(
+        alias == profile.name,
+        "profile alias did not match. Removal cancelled"
+    );
+    Ok(())
+}
+
 fn execute(cli: Cli) -> Result<ExitCode> {
     let Some(command) = cli.command else {
         Cli::command().print_help()?;
@@ -91,11 +120,13 @@ fn execute(cli: Cli) -> Result<ExitCode> {
     let store = Store::from_env()?;
     match command {
         Action::Add => {
-            let (name, email, added) = store.save_account()?;
-            if added {
-                println!("Saved {email} as profile {name:?}.");
-            } else {
-                println!("Refreshed {email} in profile {name:?}.");
+            let (name, email, outcome) = store.save_account()?;
+            match outcome {
+                SaveOutcome::Added => println!("Saved {email} as profile {name:?}."),
+                SaveOutcome::Refreshed => println!("Refreshed {email} in profile {name:?}."),
+                SaveOutcome::Reenabled => {
+                    println!("Refreshed {email} in profile {name:?} and enabled it for rotation.");
+                }
             }
         }
         Action::List => quota::list(&store)?,
@@ -117,7 +148,10 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             }
         }
         Action::Rm { number } => {
-            let (name, registry, sync_error) = store.remove_profile(number)?;
+            let snapshot = store.read()?;
+            let target = snapshot.profile_at(number)?;
+            confirm_removal(number, target)?;
+            let (name, registry, sync_error) = store.remove_profile(number, target)?;
             println!("Unregistered profile {name:?}. Its local data was kept.");
             if let Some(selected) = registry.active() {
                 report_selection(selected);

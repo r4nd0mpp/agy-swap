@@ -1,0 +1,29 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl bash dbus-daemon zsh
+          rustup toolchain install 1.89.0 --profile minimal
+          rustup component add rustfmt --toolchain stable
+      - name: Check Rust formatting
+        run: cargo +stable fmt --check
+      - name: Test with Rust 1.89
+        run: cargo +1.89.0 test --locked
+      - name: Check shell integration
+        run: |
+          sh -n install.sh
+          sh -n tests/install.sh
+          sh tests/install.sh
