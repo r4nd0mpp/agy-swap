@@ -3,7 +3,7 @@ use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Write};
 use std::num::NonZeroUsize;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{self as unix_fs, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -601,6 +601,32 @@ impl Store {
         Ok(self.root.join("linked-session.lock"))
     }
 
+    pub fn link_shared_sessions(&self, profile_dir: &Path) -> Result<()> {
+        const SHARED_SESSION_DIRS: [&str; 4] =
+            ["conversations", "brain", "annotations", "implicit"];
+
+        let shared_root = self.root.join("shared");
+        let shared_cli = shared_root.join("antigravity-cli");
+        for path in [&self.root, &shared_root, &shared_cli] {
+            private_dir(path)?;
+        }
+
+        let home = profile_dir.join("home");
+        let gemini = home.join(".gemini");
+        let profile_cli = gemini.join("antigravity-cli");
+        for path in [&home, &gemini, &profile_cli] {
+            private_dir(path)?;
+        }
+
+        for name in SHARED_SESSION_DIRS {
+            let target = shared_cli.join(name);
+            private_dir(&target)?;
+            let link = profile_cli.join(name);
+            ensure_shared_dir_symlink(&link, &target)?;
+        }
+        Ok(())
+    }
+
     pub fn profile_dir(&self, name: &str) -> Result<PathBuf> {
         let directory = self.profile_path(name);
         for path in [&self.root, &self.root.join("profiles"), &directory] {
@@ -660,4 +686,98 @@ pub fn private_dir_exists(path: &Path) -> Result<bool> {
         path.display()
     );
     Ok(true)
+}
+
+fn ensure_shared_dir_symlink(link: &Path, target: &Path) -> Result<()> {
+    match fs::symlink_metadata(link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            if fs::read_link(link).is_ok_and(|existing| existing == target) {
+                return Ok(());
+            }
+            fs::remove_file(link)
+                .with_context(|| format!("replacing stale session link {}", link.display()))?;
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            merge_dir_into(link, target)?;
+            fs::remove_dir(link).with_context(|| {
+                format!("removing migrated session directory {}", link.display())
+            })?;
+        }
+        Ok(_) => {
+            bail!(
+                "expected a directory or symlink at {} for shared sessions",
+                link.display()
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("checking {}", link.display()));
+        }
+    }
+
+    match unix_fs::symlink(target, link) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::read_link(link).is_ok_and(|existing| existing == target) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "linking shared session directory {} -> {}",
+                link.display(),
+                target.display()
+            )
+        }),
+    }
+}
+
+fn merge_dir_into(source: &Path, target: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)
+        .with_context(|| format!("reading session directory {}", source.display()))?
+    {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = target.join(entry.file_name());
+        let src_meta = fs::symlink_metadata(&src_path)?;
+        match fs::symlink_metadata(&dst_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::rename(&src_path, &dst_path).with_context(|| {
+                    format!(
+                        "moving session entry {} to {}",
+                        src_path.display(),
+                        dst_path.display()
+                    )
+                })?;
+            }
+            Ok(dst_meta) if src_meta.is_dir() && dst_meta.is_dir() => {
+                merge_dir_into(&src_path, &dst_path)?;
+                fs::remove_dir(&src_path)?;
+            }
+            Ok(dst_meta) if !src_meta.is_dir() && !dst_meta.is_dir() => {
+                let src_newer = src_meta
+                    .modified()
+                    .ok()
+                    .zip(dst_meta.modified().ok())
+                    .is_some_and(|(src_time, dst_time)| src_time > dst_time);
+                if src_newer {
+                    fs::rename(&src_path, &dst_path)?;
+                } else {
+                    fs::remove_file(&src_path)?;
+                }
+            }
+            Ok(_) => {
+                bail!(
+                    "cannot merge conflicting session entry {} into {}",
+                    src_path.display(),
+                    dst_path.display()
+                );
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", dst_path.display()));
+            }
+        }
+    }
+    Ok(())
 }

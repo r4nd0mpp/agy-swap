@@ -164,6 +164,7 @@ fn command<'a>(store: &Store, profile: &'a Profile) -> Result<NativeCommand<'a>>
                     .context(NativeFailure::SavedSignIn)?,
             );
         }
+        store.link_shared_sessions(&directory)?;
     }
 
     attach_session_lock(&mut native.command, lock, saved_login);

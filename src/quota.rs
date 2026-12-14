@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -398,10 +398,10 @@ pub fn smart_switch(store: &Store) -> Result<()> {
         switch_quota(store, current, deadline)
     };
     let current_measured = baseline.is_some();
-    let mut best = baseline
+    let mut best: Option<(&Profile, Quota)> = baseline
         .as_ref()
-        .filter(|quota| current.rotation_eligible() && quota.minimum > 0.0)
-        .map(|quota| (current, quota.minimum));
+        .filter(|quota| current.rotation_eligible() && quota.usable > 0.0)
+        .map(|quota| (current, quota.clone()));
 
     for profile in registry
         .profiles()
@@ -415,7 +415,7 @@ pub fn smart_switch(store: &Store) -> Result<()> {
         let Some(quota) = switch_quota(store, profile, deadline) else {
             continue;
         };
-        if quota.minimum == 0.0 {
+        if quota.usable == 0.0 {
             continue;
         }
         if let Some(baseline) = &baseline
@@ -431,11 +431,23 @@ pub fn smart_switch(store: &Store) -> Result<()> {
             );
             continue;
         }
-        if best.is_none_or(|(_, remaining)| quota.minimum > remaining) {
-            best = Some((profile, quota.minimum));
-        }
+        let candidate_beats_best = match &best {
+            None => baseline
+                .as_ref()
+                .map_or(true, |base| quota.shared_minimum(base).unwrap_or(0.0) > 0.0),
+            Some((_, best_quota)) => {
+                let candidate_score = quota.shared_minimum(best_quota).unwrap_or(quota.usable);
+                let best_score = best_quota
+                    .shared_minimum(&quota)
+                    .unwrap_or(best_quota.usable);
+                candidate_score > 0.0 && candidate_score > best_score
+            }
+        };
         if baseline.is_none() {
-            baseline = Some(quota);
+            baseline = Some(quota.clone());
+        }
+        if candidate_beats_best {
+            best = Some((profile, quota));
         }
     }
 
@@ -511,14 +523,17 @@ fn decide<'a>(
                 continue;
             }
         };
-        if !active.comparable(&candidate) {
+        let (Some(active_shared), Some(candidate_shared)) = (
+            active.shared_minimum(&candidate),
+            candidate.shared_minimum(&active),
+        ) else {
             eprintln!(
                 "agyswap: skipping {:?} because its quota bucket IDs differ from {:?}",
                 profile.name, current.name
             );
             continue;
-        }
-        if candidate.minimum > 0.0 {
+        };
+        if active_shared == 0.0 && candidate_shared > 0.0 {
             return Ok(Decision::Switch(profile));
         }
     }
@@ -552,14 +567,26 @@ fn fetch(store: &Store, profile: &Profile, deadline: Instant) -> Result<Quota> {
     parse_quota(&output.stdout)
 }
 
+#[derive(Clone)]
 struct Quota {
-    buckets: HashSet<String>,
+    buckets: HashMap<String, f64>,
     minimum: f64,
+    usable: f64,
 }
 
 impl Quota {
     fn comparable(&self, other: &Self) -> bool {
-        self.buckets == other.buckets
+        self.buckets.keys().any(|id| other.buckets.contains_key(id))
+    }
+
+    fn shared_minimum(&self, other: &Self) -> Option<f64> {
+        let mut minimum: Option<f64> = None;
+        for (id, &remaining) in &self.buckets {
+            if other.buckets.contains_key(id) {
+                minimum = Some(minimum.map_or(remaining, |current| current.min(remaining)));
+            }
+        }
+        minimum
     }
 }
 
@@ -622,34 +649,43 @@ fn parse_usage(bytes: &[u8]) -> Result<Usage> {
 }
 
 fn parse_quota(bytes: &[u8]) -> Result<Quota> {
-    let mut buckets = HashSet::new();
+    let mut buckets = HashMap::new();
     let mut minimum = 1.0_f64;
-    for bucket in parse_usage(bytes)?
-        .groups
-        .into_iter()
-        .flat_map(|group| group.buckets)
-    {
-        if bucket.disabled {
-            continue;
+    let mut usable = 0.0_f64;
+    for group in parse_usage(bytes)?.groups {
+        let mut group_min: Option<f64> = None;
+        for bucket in group.buckets {
+            if bucket.disabled {
+                continue;
+            }
+            let remaining = bucket.remaining();
+            let id = match bucket.id {
+                Value::String(id) if !id.is_empty() => id,
+                _ => bail!("agy usage returned a bucket with no ID"),
+            };
+            let remaining = remaining.with_context(|| {
+                format!("agy usage bucket {id:?} has no valid remaining fraction")
+            })?;
+            minimum = minimum.min(remaining);
+            group_min = Some(group_min.map_or(remaining, |current| current.min(remaining)));
+            ensure!(
+                buckets.insert(id, remaining).is_none(),
+                "agy usage returned duplicate bucket IDs"
+            );
         }
-        let remaining = bucket.remaining();
-        let id = match bucket.id {
-            Value::String(id) if !id.is_empty() => id,
-            _ => bail!("agy usage returned a bucket with no ID"),
-        };
-        let remaining = remaining
-            .with_context(|| format!("agy usage bucket {id:?} has no valid remaining fraction"))?;
-        minimum = minimum.min(remaining);
-        ensure!(
-            buckets.insert(id),
-            "agy usage returned duplicate bucket IDs"
-        );
+        if let Some(group_min) = group_min {
+            usable = usable.max(group_min);
+        }
     }
     ensure!(
         !buckets.is_empty(),
         "agy usage returned no measured quota buckets"
     );
-    Ok(Quota { buckets, minimum })
+    Ok(Quota {
+        buckets,
+        minimum,
+        usable,
+    })
 }
 
 #[cfg(test)]

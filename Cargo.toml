@@ -1,9 +1,9 @@
 [package]
 name = "agyswap"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Run Google Antigravity CLI with separate Linux account profiles"
+description = "Switch Google Antigravity CLI (agy) accounts on Linux with shared sessions and smart quota rotation"
 readme = "README.md"
 repository = "https://github.com/r4nd0mpp/agy-swap"
 

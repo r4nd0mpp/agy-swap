@@ -1643,6 +1643,127 @@ fn killing_preflight_releases_the_profile_lock() {
     assert_eq!(test.take_native_calls(), "usage alpha\nrun alpha\n");
 }
 
+#[test]
+fn smart_swap_supports_mixed_tier_and_partially_exhausted_multi_group_profiles() {
+    let test = Fixture::new();
+    test.seed_legacy(&["depleted", "pro-partial"], &[]);
+    test.success(&["smart", "auto"]);
+
+    // Exhausted free-tier profile rotates to pro profile that still has shared Gemini quota
+    // even though its 3p-weekly bucket is exhausted.
+    let launch = test
+        .command()
+        .args(["shell-launch", "--"])
+        .env("QUOTA_EXHAUSTED", "depleted")
+        .output()
+        .unwrap();
+    assert_eq!(success(launch), "session pro-partial\n");
+    test.assert_active("pro-partial");
+
+    // smart switch from exhausted free-tier also picks pro-partial.
+    test.success(&["use", "1"]);
+    let switched = test
+        .command()
+        .args(["smart", "switch"])
+        .env("QUOTA_EXHAUSTED", "depleted")
+        .output()
+        .unwrap();
+    assert_eq!(success(switched), "Selected profile: pro-partial\n");
+    test.assert_active("pro-partial");
+
+    // smart switch stays on pro-partial when depleted has 0% on shared buckets.
+    let kept = test
+        .command()
+        .args(["smart", "switch"])
+        .env("QUOTA_EXHAUSTED", "depleted")
+        .output()
+        .unwrap();
+    assert_eq!(success(kept), "Selected profile: pro-partial\n");
+    test.assert_active("pro-partial");
+
+    // smart auto does not rotate away from pro-partial to a free-tier profile that lacks
+    // the exhausted 3p-weekly bucket, but does rotate to pro-full which has both.
+    test.seed_legacy(&["pro-partial", "beta"], &[]);
+    test.success(&["smart", "auto"]);
+    let stayed = test.success(&["shell-launch", "--"]);
+    assert_eq!(stayed, "session pro-partial\n");
+    test.assert_active("pro-partial");
+
+    test.seed_legacy(&["pro-partial", "beta", "pro-full"], &[]);
+    test.success(&["smart", "auto"]);
+    let rotated = test.success(&["shell-launch", "--"]);
+    assert_eq!(rotated, "session pro-full\n");
+    test.assert_active("pro-full");
+}
+
+#[test]
+fn profiles_share_session_directories_while_keeping_credentials_isolated() {
+    let test = Fixture::new();
+    let plain = test.plain_login_file();
+    let first = write_login(&plain, "alice@example.invalid", "fixture-alice");
+    test.success(&["add"]);
+    let second = write_login(&plain, "bob@example.invalid", "fixture-bob");
+    test.success(&["add"]);
+
+    // Seed pre-existing per-profile conversations before first launch to verify migration.
+    let cli_dir = |name: &str| {
+        test.store()
+            .join("profiles")
+            .join(name)
+            .join("home/.gemini/antigravity-cli")
+    };
+    let p1_conv = cli_dir("account-1").join("conversations");
+    let p2_conv = cli_dir("account-2").join("conversations");
+    fs::create_dir_all(&p1_conv).unwrap();
+    fs::create_dir_all(&p2_conv).unwrap();
+    fs::write(p1_conv.join("conv-1.db"), b"from-account-1").unwrap();
+    fs::write(p2_conv.join("conv-2.db"), b"from-account-2").unwrap();
+
+    // Launching both profiles links them to the shared store and preserves both conversations.
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-1\n");
+    test.success(&["use", "2"]);
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-2\n");
+
+    let shared_conv = test.store().join("shared/antigravity-cli/conversations");
+    assert!(
+        fs::symlink_metadata(&p1_conv)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(&p2_conv)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_link(&p1_conv).unwrap(), shared_conv);
+    assert_eq!(fs::read_link(&p2_conv).unwrap(), shared_conv);
+    assert_eq!(
+        fs::read(p1_conv.join("conv-1.db")).unwrap(),
+        b"from-account-1"
+    );
+    assert_eq!(
+        fs::read(p1_conv.join("conv-2.db")).unwrap(),
+        b"from-account-2"
+    );
+    assert_eq!(
+        fs::read(p2_conv.join("conv-1.db")).unwrap(),
+        b"from-account-1"
+    );
+    assert_eq!(
+        fs::read(p2_conv.join("conv-2.db")).unwrap(),
+        b"from-account-2"
+    );
+
+    // Credentials remain isolated per profile.
+    assert_eq!(fs::read(test.saved_login_file("account-1")).unwrap(), first);
+    assert_eq!(
+        fs::read(test.saved_login_file("account-2")).unwrap(),
+        second
+    );
+}
+
 const NATIVE: &str = r#"#!/bin/sh
 profile=${HOME%/home}
 profile=${profile##*/}
@@ -1732,6 +1853,14 @@ case "$1" in
         fraction=",\"remaining_fraction\":$remaining"
         if [ "$QUOTA_UNMEASURED" = "$profile" ]; then
             fraction=
+        fi
+        if [ "$profile" = pro-partial ]; then
+            printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"weekly","window":"weekly","remaining_fraction":0.186},{"id":"gemini-5h","window":"5h","remaining_fraction":0.983}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0},{"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}\n'
+            exit
+        fi
+        if [ "$profile" = pro-full ]; then
+            printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"weekly","window":"weekly","remaining_fraction":0.5},{"id":"gemini-5h","window":"5h","remaining_fraction":0.8}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.6}]}]}}}\n'
+            exit
         fi
         if [ "$profile" = gamma ]; then
             printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
