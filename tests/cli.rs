@@ -1965,6 +1965,86 @@ fn version_and_update_work_against_a_git_repository() {
     assert_eq!(fs::read_to_string(&marker).unwrap(), "installed\n");
 }
 
+#[test]
+fn profiles_share_config_settings_and_onboarding_state_across_new_accounts() {
+    let test = Fixture::new();
+    let plain_home = test.0.path().join("home");
+    let plain_cli = plain_home.join(".gemini/antigravity-cli");
+    let plain_cfg = plain_home.join(".gemini/config");
+    fs::create_dir_all(&plain_cli).unwrap();
+    fs::create_dir_all(&plain_cfg).unwrap();
+    fs::write(
+        plain_cli.join("settings.json"),
+        r#"{"colorScheme":"dark","trustedWorkspaces":["/tmp/work"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        plain_cli.join("jetski_state.pbtxt"),
+        "post_onboarding: {}
+",
+    )
+    .unwrap();
+    fs::write(
+        plain_cfg.join("config.json"),
+        r#"{"plugins":{"swarm":{"enabled":true}}}"#,
+    )
+    .unwrap();
+
+    let plain = test.plain_login_file();
+    write_login(&plain, "alice@example.invalid", "fixture-alice");
+    test.success(&["add"]);
+    write_login(&plain, "bob@example.invalid", "fixture-bob");
+    test.success(&["add"]);
+
+    // Launch account-1, then switch to brand-new account-2.
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-1\n");
+    test.success(&["use", "2"]);
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-2\n");
+
+    let shared_cli = test.store().join("shared/antigravity-cli");
+    let shared_cfg = test.store().join("shared/gemini-config");
+    for name in ["account-1", "account-2"] {
+        let home = test.store().join("profiles").join(name).join("home");
+        let cfg_link = home.join(".gemini/config");
+        assert_eq!(fs::read_link(&cfg_link).unwrap(), shared_cfg);
+        assert!(
+            fs::read_to_string(cfg_link.join("config.json"))
+                .unwrap()
+                .contains("swarm")
+        );
+        for file in ["settings.json", "jetski_state.pbtxt"] {
+            let link = home.join(".gemini/antigravity-cli").join(file);
+            assert_eq!(fs::read_link(&link).unwrap(), shared_cli.join(file));
+        }
+        assert!(
+            fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json"))
+                .unwrap()
+                .contains("/tmp/work")
+        );
+    }
+
+    // If agy atomically replaces settings.json with a newer regular file in account-2,
+    // the next launch syncs it back into shared so account-1 sees the updated config.
+    let p2_settings = test
+        .store()
+        .join("profiles/account-2/home/.gemini/antigravity-cli/settings.json");
+    fs::remove_file(&p2_settings).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&p2_settings, r#"{"colorScheme":"light"}"#).unwrap();
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-2\n");
+    assert_eq!(
+        fs::read_link(&p2_settings).unwrap(),
+        shared_cli.join("settings.json")
+    );
+    let p1_settings = test
+        .store()
+        .join("profiles/account-1/home/.gemini/antigravity-cli/settings.json");
+    assert_eq!(
+        fs::read_to_string(&p1_settings).unwrap(),
+        r#"{"colorScheme":"light"}"#
+    );
+}
+
 const NATIVE: &str = r#"#!/bin/sh
 profile=${HOME%/home}
 profile=${profile##*/}

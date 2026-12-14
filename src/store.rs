@@ -602,18 +602,40 @@ impl Store {
     }
 
     pub fn needs_shared_session_link(&self, profile_dir: &Path) -> Result<bool> {
-        let shared_cli = self.root.join("shared").join("antigravity-cli");
-        let profile_cli = profile_dir.join("home/.gemini/antigravity-cli");
+        let shared_root = self.root.join("shared");
+        let shared_cli = shared_root.join("antigravity-cli");
+        let shared_config = shared_root.join("gemini-config");
+        let gemini = profile_dir.join("home/.gemini");
+        let profile_cli = gemini.join("antigravity-cli");
+
+        if !dir_linked_to(&gemini.join("config"), &shared_config)? {
+            return Ok(true);
+        }
         for name in SHARED_SESSION_DIRS {
+            if !dir_linked_to(&profile_cli.join(name), &shared_cli.join(name))? {
+                return Ok(true);
+            }
+        }
+        let native_cli = native_gemini_cli_dir();
+        for name in SHARED_CLI_FILES {
             let target = shared_cli.join(name);
             let link = profile_cli.join(name);
-            let linked = fs::symlink_metadata(&link)
-                .ok()
-                .is_some_and(|meta| meta.file_type().is_symlink())
-                && fs::read_link(&link).is_ok_and(|existing| existing == target)
-                && private_dir_exists(&target)?;
-            if !linked {
-                return Ok(true);
+            let target_exists = fs::symlink_metadata(&target).is_ok();
+            let link_meta = fs::symlink_metadata(&link).ok();
+            let native_exists = native_cli
+                .as_ref()
+                .is_some_and(|dir| fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_file()));
+            match link_meta {
+                Some(meta) if meta.file_type().is_symlink() => {
+                    if !fs::read_link(&link).is_ok_and(|existing| existing == target)
+                        || !target_exists
+                    {
+                        return Ok(true);
+                    }
+                }
+                Some(_) => return Ok(true),
+                None if target_exists || native_exists => return Ok(true),
+                None => {}
             }
         }
         Ok(false)
@@ -634,7 +656,8 @@ impl Store {
 
         let shared_root = self.root.join("shared");
         let shared_cli = shared_root.join("antigravity-cli");
-        for path in [&self.root, &shared_root, &shared_cli] {
+        let shared_config = shared_root.join("gemini-config");
+        for path in [&self.root, &shared_root, &shared_cli, &shared_config] {
             private_dir(path)?;
         }
 
@@ -645,11 +668,22 @@ impl Store {
             private_dir(path)?;
         }
 
+        ensure_shared_dir_symlink(&gemini.join("config"), &shared_config)?;
+        seed_dir_from_native_if_empty(&shared_config, native_gemini_config_dir().as_deref())?;
+
         for name in SHARED_SESSION_DIRS {
             let target = shared_cli.join(name);
             private_dir(&target)?;
             let link = profile_cli.join(name);
             ensure_shared_dir_symlink(&link, &target)?;
+        }
+
+        let native_cli = native_gemini_cli_dir();
+        for name in SHARED_CLI_FILES {
+            let target = shared_cli.join(name);
+            let link = profile_cli.join(name);
+            let native_file = native_cli.as_ref().map(|dir| dir.join(name));
+            ensure_shared_file_symlink(&link, &target, native_file.as_deref())?;
         }
         Ok(())
     }
@@ -716,6 +750,176 @@ pub fn private_dir_exists(path: &Path) -> Result<bool> {
 }
 
 const SHARED_SESSION_DIRS: [&str; 4] = ["conversations", "brain", "annotations", "implicit"];
+const SHARED_CLI_FILES: [&str; 3] = ["settings.json", "jetski_state.pbtxt", "history.jsonl"];
+
+fn dir_linked_to(link: &Path, target: &Path) -> Result<bool> {
+    Ok(fs::symlink_metadata(link)
+        .ok()
+        .is_some_and(|meta| meta.file_type().is_symlink())
+        && fs::read_link(link).is_ok_and(|existing| existing == target)
+        && private_dir_exists(target)?)
+}
+
+fn native_gemini_dir() -> Option<PathBuf> {
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    home.is_absolute().then(|| home.join(".gemini"))
+}
+
+fn native_gemini_cli_dir() -> Option<PathBuf> {
+    native_gemini_dir().map(|dir| dir.join("antigravity-cli"))
+}
+
+fn native_gemini_config_dir() -> Option<PathBuf> {
+    native_gemini_dir().map(|dir| dir.join("config"))
+}
+
+fn seed_dir_from_native_if_empty(target: &Path, native: Option<&Path>) -> Result<()> {
+    let Some(native) = native else {
+        return Ok(());
+    };
+    if fs::read_dir(target)?.next().is_some() {
+        return Ok(());
+    }
+    let Ok(meta) = fs::symlink_metadata(native) else {
+        return Ok(());
+    };
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    copy_regular_tree(native, target)
+}
+
+fn copy_regular_tree(source: &Path, target: &Path) -> Result<()> {
+    for entry in fs::read_dir(source)
+        .with_context(|| format!("reading native config directory {}", source.display()))?
+    {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = target.join(entry.file_name());
+        let src_meta = fs::symlink_metadata(&src_path)?;
+        if src_meta.file_type().is_symlink() {
+            continue;
+        }
+        if src_meta.is_dir() {
+            if fs::symlink_metadata(&dst_path).is_err() {
+                DirBuilder::new().mode(0o700).create(&dst_path)?;
+            }
+            copy_regular_tree(&src_path, &dst_path)?;
+        } else if src_meta.is_file() && fs::symlink_metadata(&dst_path).is_err() {
+            copy_private_file(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_private_file(source: &Path, target: &Path) -> Result<()> {
+    let parent = target
+        .parent()
+        .context("shared config destination has no parent directory")?;
+    let bytes = fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(target)
+        .map_err(|error| error.error)
+        .with_context(|| format!("writing {}", target.display()))?;
+    Ok(())
+}
+
+fn ensure_shared_file_symlink(
+    link: &Path,
+    target: &Path,
+    native_seed: Option<&Path>,
+) -> Result<()> {
+    match fs::symlink_metadata(link) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let existing = fs::read_link(link)
+                .with_context(|| format!("reading shared file symlink {}", link.display()))?;
+            if existing != target {
+                bail!(
+                    "refusing to replace existing symlink at {} pointing to {}",
+                    link.display(),
+                    existing.display()
+                );
+            }
+            if fs::symlink_metadata(target).is_ok() {
+                return Ok(());
+            }
+            if let Some(native) = native_seed
+                && fs::symlink_metadata(native).is_ok_and(|meta| meta.is_file())
+            {
+                copy_private_file(native, target)?;
+                return Ok(());
+            }
+            // Dangling symlink with no backing file yet; leave it clean until created.
+            fs::remove_file(link)?;
+            return Ok(());
+        }
+        Ok(metadata) if metadata.is_file() => match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                move_file_without_overwrite(link, target)?;
+            }
+            Ok(target_meta) if target_meta.is_file() => {
+                let link_newer = metadata
+                    .modified()
+                    .ok()
+                    .zip(target_meta.modified().ok())
+                    .is_some_and(|(src, dst)| src > dst);
+                if link_newer && !files_equal(link, target)? {
+                    copy_private_file(link, target)?;
+                }
+                fs::remove_file(link)
+                    .with_context(|| format!("removing migrated config file {}", link.display()))?;
+            }
+            Ok(_) => {
+                bail!(
+                    "expected a regular file at {} for shared config",
+                    target.display()
+                );
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", target.display()));
+            }
+        },
+        Ok(_) => {
+            bail!(
+                "expected a regular file or symlink at {} for shared config",
+                link.display()
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(target).is_err() {
+                if let Some(native) = native_seed
+                    && fs::symlink_metadata(native).is_ok_and(|meta| meta.is_file())
+                {
+                    copy_private_file(native, target)?;
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("checking {}", link.display()));
+        }
+    }
+
+    match unix_fs::symlink(target, link) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && fs::read_link(link).is_ok_and(|existing| existing == target) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "linking shared config file {} -> {}",
+                link.display(),
+                target.display()
+            )
+        }),
+    }
+}
 
 fn ensure_shared_dir_symlink(link: &Path, target: &Path) -> Result<()> {
     match fs::symlink_metadata(link) {
