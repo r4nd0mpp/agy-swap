@@ -3,6 +3,7 @@ mod keyring;
 mod native;
 mod quota;
 mod store;
+mod update;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -52,6 +53,17 @@ enum Action {
     Smart {
         #[command(subcommand)]
         action: SmartAction,
+    },
+    /// Show the installed agyswap version.
+    Version,
+    /// Update agyswap from GitHub and refresh shell integration.
+    Update {
+        /// Check whether a newer version is available without installing.
+        #[arg(long)]
+        check: bool,
+        /// Reinstall even if the latest version is already installed.
+        #[arg(long)]
+        force: bool,
     },
     #[command(hide = true)]
     ShellLaunch {
@@ -117,8 +129,20 @@ fn execute(cli: Cli) -> Result<ExitCode> {
         Cli::command().print_help()?;
         return Ok(ExitCode::SUCCESS);
     };
+    match command {
+        Action::Version => {
+            println!("agyswap {}", env!("CARGO_PKG_VERSION"));
+            return Ok(ExitCode::SUCCESS);
+        }
+        Action::Update { check, force } => {
+            update::run(check, force)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
     let store = Store::from_env()?;
     match command {
+        Action::Version | Action::Update { .. } => unreachable!(),
         Action::Add => {
             let (name, email, outcome) = store.save_account()?;
             match outcome {

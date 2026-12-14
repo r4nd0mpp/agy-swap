@@ -182,7 +182,9 @@ fn help_lists_only_the_public_commands_and_old_triggers_are_rejected() {
     assert_eq!(test.success(&[]), help);
     assert_eq!(
         public_commands(help),
-        ["add", "use", "switch", "list", "rm", "smart"]
+        [
+            "add", "use", "switch", "list", "rm", "smart", "version", "update"
+        ]
     );
     assert_eq!(
         public_commands(test.success(&["smart", "--help"])),
@@ -1881,6 +1883,86 @@ fn session_migration_preserves_colliding_files_and_rejects_symlinks() {
     assert!(!failed.status.success());
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(stderr.contains("refusing to migrate symlink"), "{stderr}");
+}
+
+#[test]
+fn version_and_update_work_against_a_git_repository() {
+    let test = Fixture::new();
+    let expected = format!("agyswap {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(test.success(&["--version"]), expected);
+    assert_eq!(test.success(&["version"]), expected);
+
+    let remote = test.0.path().join("remote-repo");
+    fs::create_dir_all(&remote).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&remote)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.invalid"]);
+    fs::write(
+        remote.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"agyswap\"\nversion = \"{}\"\n",
+            env!("CARGO_PKG_VERSION")
+        ),
+    )
+    .unwrap();
+    let marker = test.0.path().join("installer-ran");
+    fs::write(
+        remote.join("install.sh"),
+        format!("#!/bin/sh\nprintf 'installed\n' > {:?}\n", marker),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let up_to_date = success(
+        test.command()
+            .args(["update", "--check"])
+            .env("AGY_SWAP_REPO", &remote)
+            .output()
+            .unwrap(),
+    );
+    assert!(up_to_date.contains("is up to date"), "{up_to_date}");
+    assert!(!marker.exists());
+
+    fs::write(
+        remote.join("Cargo.toml"),
+        "[package]\nname = \"agyswap\"\nversion = \"9.9.9\"\n",
+    )
+    .unwrap();
+    git(&["commit", "-q", "-am", "bump"]);
+
+    let available = success(
+        test.command()
+            .args(["update", "--check"])
+            .env("AGY_SWAP_REPO", &remote)
+            .output()
+            .unwrap(),
+    );
+    assert!(available.contains("-> 9.9.9 available"), "{available}");
+    assert!(!marker.exists());
+
+    let updated = success(
+        test.command()
+            .args(["update"])
+            .env("AGY_SWAP_REPO", &remote)
+            .output()
+            .unwrap(),
+    );
+    assert!(updated.contains("Updating agyswap"), "{updated}");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "installed\n");
 }
 
 const NATIVE: &str = r#"#!/bin/sh

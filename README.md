@@ -65,6 +65,8 @@ agy
 | `agyswap smart switch` | Immediately select the enabled profile with the most usable remaining quota. |
 | `agyswap smart auto` | Enable automatic quota-based rotation before future `agy` launches. |
 | `agyswap smart auto off` | Return to manual profile selection (default). |
+| `agyswap version` / `agyswap --version` | Show the installed `agyswap` version. |
+| `agyswap update` | Fetch the latest release from GitHub, rebuild via Cargo, and refresh shell integration (`--check` to check only, `--force` to reinstall). |
 
 ### Native Passthrough
 
