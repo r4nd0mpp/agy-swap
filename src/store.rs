@@ -447,6 +447,63 @@ impl Store {
         Ok(registry)
     }
 
+    pub fn rename_profile(&self, number: NonZeroUsize, new_name: &str) -> Result<(String, String)> {
+        validate_name(new_name)?;
+        let lock = self.open_lock()?;
+        lock.lock().context("locking profile registry")?;
+        let mut registry = self.read()?;
+        let index = registry.number_index(number)?;
+        let old_name = registry.profiles[index].name.clone();
+        if old_name == new_name {
+            return Ok((old_name, new_name.to_owned()));
+        }
+        ensure!(
+            !registry
+                .profiles
+                .iter()
+                .any(|profile| profile.name == new_name)
+                && !registry.removed_accounts.contains_key(new_name)
+                && !registry.pending_accounts.contains_key(new_name),
+            "profile alias {new_name:?} is already in use"
+        );
+
+        let is_linked = registry.profiles[index].source == ProfileSource::Linked;
+        let old_dir = self.profile_path(&old_name);
+        let new_dir = self.profile_path(new_name);
+        let mut moved_dir = false;
+        let _session_lock = if !is_linked && old_dir.exists() {
+            let session_lock = native::lock_profile(&old_dir, &old_name)?;
+            ensure!(
+                !new_dir.exists(),
+                "profile directory {} already exists",
+                new_dir.display()
+            );
+            fs::rename(&old_dir, &new_dir).with_context(|| {
+                format!(
+                    "renaming profile directory {} to {}",
+                    old_dir.display(),
+                    new_dir.display()
+                )
+            })?;
+            moved_dir = true;
+            Some(session_lock)
+        } else {
+            None
+        };
+
+        registry.profiles[index].name = new_name.to_owned();
+        if registry.active.as_deref() == Some(old_name.as_str()) {
+            registry.active = Some(new_name.to_owned());
+        }
+        if let Err(error) = self.write(&registry) {
+            if moved_dir {
+                let _ = fs::rename(&new_dir, &old_dir);
+            }
+            return Err(error).context("saving renamed profile registry");
+        }
+        Ok((old_name, new_name.to_owned()))
+    }
+
     pub fn remove_profile(
         &self,
         number: NonZeroUsize,

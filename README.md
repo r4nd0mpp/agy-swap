@@ -60,13 +60,15 @@ agy
 |---|---|
 | `agyswap add` | Save the current native `agy` sign-in as a profile, or refresh an existing account's OAuth token. |
 | `agyswap list` | List all profiles with their number, email, active status, and live quota breakdown. |
+| `agyswap current` | Print the active profile alias (or `--email` for the email) for shell prompts without querying quota. |
+| `agyswap rename <n> <alias>` | Rename profile `<n>` to a custom alias (e.g. `work`, `pro`, `personal`). |
 | `agyswap use <n>` / `agyswap switch <n>` | Select profile `<n>` (1-based index from `agyswap list`) for future `agy` launches. |
 | `agyswap rm <n>` | Unregister profile `<n>` after confirming its alias (keeps local profile data on disk). |
 | `agyswap smart switch` | Immediately select the enabled profile with the most usable remaining quota. |
 | `agyswap smart auto` | Enable automatic quota-based rotation before future `agy` launches. |
 | `agyswap smart auto off` | Return to manual profile selection (default). |
 | `agyswap version` / `agyswap --version` | Show the installed `agyswap` version. |
-| `agyswap update` | Fetch the latest release from GitHub, rebuild via Cargo, and refresh shell integration (`--check` to check only, `--force` to reinstall). |
+| `agyswap update` | Update to the latest GitHub release (downloads verified prebuilt Linux binary when available, or rebuilds from source via Cargo; supports `--check` and `--force`). |
 
 ### Native Passthrough
 

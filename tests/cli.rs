@@ -183,7 +183,7 @@ fn help_lists_only_the_public_commands_and_old_triggers_are_rejected() {
     assert_eq!(
         public_commands(help),
         [
-            "add", "use", "switch", "list", "rm", "smart", "version", "update"
+            "add", "use", "switch", "list", "current", "rename", "rm", "smart", "version", "update"
         ]
     );
     assert_eq!(
@@ -2043,6 +2043,58 @@ fn profiles_share_config_settings_and_onboarding_state_across_new_accounts() {
         fs::read_to_string(&p1_settings).unwrap(),
         r#"{"colorScheme":"light"}"#
     );
+}
+
+#[test]
+fn current_and_rename_manage_profile_aliases_without_quota_calls() {
+    let test = Fixture::new();
+    // Empty store prints nothing and exits 0 for prompt safety.
+    assert_eq!(test.success(&["current"]), "");
+    assert_eq!(test.success(&["current", "--email"]), "");
+
+    let plain = test.plain_login_file();
+    write_login(&plain, "alice@example.invalid", "fixture-alice");
+    test.success(&["add"]);
+    write_login(&plain, "bob@example.invalid", "fixture-bob");
+    test.success(&["add"]);
+
+    assert_eq!(test.success(&["current"]), "account-1\n");
+    assert_eq!(
+        test.success(&["current", "--email"]),
+        "alice@example.invalid\n"
+    );
+    assert!(!test.0.path().join("native-calls").exists());
+
+    assert_eq!(
+        test.success(&["rename", "1", "pro"]),
+        "Renamed profile \"account-1\" to \"pro\".\n"
+    );
+    assert_eq!(test.success(&["current"]), "pro\n");
+    assert_eq!(
+        test.success(&["current", "--email"]),
+        "alice@example.invalid\n"
+    );
+    assert!(test.saved_login_file("pro").exists());
+    assert!(!test.store().join("profiles/account-1").exists());
+    assert_eq!(test.success(&["shell-launch", "--"]), "session pro\n");
+
+    // Duplicate alias is rejected.
+    let dup = test
+        .command()
+        .args(["rename", "2", "pro"])
+        .output()
+        .unwrap();
+    assert!(!dup.status.success());
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("already in use"));
+
+    // Invalid alias is rejected.
+    let bad = test
+        .command()
+        .args(["rename", "2", "../evil"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid profile name"));
 }
 
 const NATIVE: &str = r#"#!/bin/sh

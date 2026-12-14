@@ -42,6 +42,18 @@ enum Action {
     },
     /// List profiles, their account and rotation status, and quota.
     List,
+    /// Print the currently selected profile alias (or email with `--email`).
+    Current {
+        /// Print the saved account email instead of the profile alias when available.
+        #[arg(long)]
+        email: bool,
+    },
+    /// Rename a profile alias by its number in `agyswap list`.
+    Rename {
+        #[arg(value_parser = parse_profile_number, allow_negative_numbers = true)]
+        number: NonZeroUsize,
+        alias: String,
+    },
     /// Unregister a profile by list number and keep its local data.
     ///
     /// Type the displayed profile alias on stdin to confirm.
@@ -154,6 +166,21 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             }
         }
         Action::List => quota::list(&store)?,
+        Action::Current { email } => {
+            let registry = store.read()?;
+            if let Some(active) = registry.active() {
+                let profile = registry.resolve(Some(active))?;
+                if email && let ProfileSource::Saved { email } = &profile.source {
+                    println!("{email}");
+                } else {
+                    println!("{}", profile.name);
+                }
+            }
+        }
+        Action::Rename { number, alias } => {
+            let (old, new) = store.rename_profile(number, &alias)?;
+            println!("Renamed profile {old:?} to {new:?}.");
+        }
         Action::Use { number } | Action::Switch { number } => {
             let registry = store.update(|registry| registry.select_number(number))?;
             report_selection(registry.require_active()?);
