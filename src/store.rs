@@ -601,9 +601,36 @@ impl Store {
         Ok(self.root.join("linked-session.lock"))
     }
 
+    pub fn needs_shared_session_link(&self, profile_dir: &Path) -> Result<bool> {
+        let shared_cli = self.root.join("shared").join("antigravity-cli");
+        let profile_cli = profile_dir.join("home/.gemini/antigravity-cli");
+        for name in SHARED_SESSION_DIRS {
+            let target = shared_cli.join(name);
+            let link = profile_cli.join(name);
+            let linked = fs::symlink_metadata(&link)
+                .ok()
+                .is_some_and(|meta| meta.file_type().is_symlink())
+                && fs::read_link(&link).is_ok_and(|existing| existing == target)
+                && private_dir_exists(&target)?;
+            if !linked {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn link_shared_sessions(&self, profile_dir: &Path) -> Result<()> {
-        const SHARED_SESSION_DIRS: [&str; 4] =
-            ["conversations", "brain", "annotations", "implicit"];
+        private_dir(&self.root)?;
+        let migration_lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.root.join("shared-sessions.lock"))
+            .context("opening shared session migration lock")?;
+        migration_lock
+            .lock()
+            .context("locking shared session migration")?;
 
         let shared_root = self.root.join("shared");
         let shared_cli = shared_root.join("antigravity-cli");
@@ -688,14 +715,21 @@ pub fn private_dir_exists(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+const SHARED_SESSION_DIRS: [&str; 4] = ["conversations", "brain", "annotations", "implicit"];
+
 fn ensure_shared_dir_symlink(link: &Path, target: &Path) -> Result<()> {
     match fs::symlink_metadata(link) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            if fs::read_link(link).is_ok_and(|existing| existing == target) {
+            let existing = fs::read_link(link)
+                .with_context(|| format!("reading session symlink {}", link.display()))?;
+            if existing == target {
                 return Ok(());
             }
-            fs::remove_file(link)
-                .with_context(|| format!("replacing stale session link {}", link.display()))?;
+            bail!(
+                "refusing to replace existing symlink at {} pointing to {}",
+                link.display(),
+                existing.display()
+            );
         }
         Ok(metadata) if metadata.is_dir() => {
             merge_dir_into(link, target)?;
@@ -739,45 +773,130 @@ fn merge_dir_into(source: &Path, target: &Path) -> Result<()> {
     {
         let entry = entry?;
         let src_path = entry.path();
-        let dst_path = target.join(entry.file_name());
+        let file_name = entry.file_name();
+        let dst_path = target.join(&file_name);
         let src_meta = fs::symlink_metadata(&src_path)?;
-        match fs::symlink_metadata(&dst_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                fs::rename(&src_path, &dst_path).with_context(|| {
-                    format!(
-                        "moving session entry {} to {}",
+        if src_meta.file_type().is_symlink() {
+            bail!(
+                "refusing to migrate symlink {} into shared session store",
+                src_path.display()
+            );
+        }
+        if src_meta.is_dir() {
+            match fs::symlink_metadata(&dst_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&dst_path).with_context(|| {
+                        format!("creating shared session directory {}", dst_path.display())
+                    })?;
+                    merge_dir_into(&src_path, &dst_path)?;
+                    fs::remove_dir(&src_path)?;
+                }
+                Ok(dst_meta) if dst_meta.is_dir() => {
+                    merge_dir_into(&src_path, &dst_path)?;
+                    fs::remove_dir(&src_path)?;
+                }
+                Ok(_) => {
+                    bail!(
+                        "cannot merge directory {} into non-directory {}",
                         src_path.display(),
                         dst_path.display()
-                    )
-                })?;
-            }
-            Ok(dst_meta) if src_meta.is_dir() && dst_meta.is_dir() => {
-                merge_dir_into(&src_path, &dst_path)?;
-                fs::remove_dir(&src_path)?;
-            }
-            Ok(dst_meta) if !src_meta.is_dir() && !dst_meta.is_dir() => {
-                let src_newer = src_meta
-                    .modified()
-                    .ok()
-                    .zip(dst_meta.modified().ok())
-                    .is_some_and(|(src_time, dst_time)| src_time > dst_time);
-                if src_newer {
-                    fs::rename(&src_path, &dst_path)?;
-                } else {
-                    fs::remove_file(&src_path)?;
+                    );
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("checking {}", dst_path.display()));
                 }
             }
-            Ok(_) => {
-                bail!(
-                    "cannot merge conflicting session entry {} into {}",
-                    src_path.display(),
-                    dst_path.display()
-                );
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("checking {}", dst_path.display()));
-            }
+        } else if src_meta.is_file() {
+            move_file_without_overwrite(&src_path, &dst_path)?;
+        } else {
+            bail!(
+                "refusing to migrate non-regular session entry {}",
+                src_path.display()
+            );
         }
     }
     Ok(())
+}
+
+fn move_file_without_overwrite(src_path: &Path, dst_path: &Path) -> Result<()> {
+    match fs::hard_link(src_path, dst_path) {
+        Ok(()) => {
+            fs::remove_file(src_path).with_context(|| {
+                format!("removing migrated session file {}", src_path.display())
+            })?;
+            return Ok(());
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "moving session file {} to {}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            });
+        }
+    }
+
+    let dst_meta = fs::symlink_metadata(dst_path)
+        .with_context(|| format!("checking {}", dst_path.display()))?;
+    if !dst_meta.is_file() {
+        bail!(
+            "cannot merge file {} into non-file {}",
+            src_path.display(),
+            dst_path.display()
+        );
+    }
+    if files_equal(src_path, dst_path)? {
+        fs::remove_file(src_path)
+            .with_context(|| format!("removing duplicate session file {}", src_path.display()))?;
+        return Ok(());
+    }
+
+    let parent = dst_path
+        .parent()
+        .context("shared session destination has no parent directory")?;
+    let stem = dst_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session");
+    let ext = dst_path.extension().and_then(|e| e.to_str());
+    for suffix in 1..=10_000_u32 {
+        let candidate_name = match ext {
+            Some(ext) => format!("{stem}.migrated-{suffix}.{ext}"),
+            None => format!("{stem}.migrated-{suffix}"),
+        };
+        let candidate = parent.join(candidate_name);
+        match fs::hard_link(src_path, &candidate) {
+            Ok(()) => {
+                fs::remove_file(src_path).with_context(|| {
+                    format!("removing migrated session file {}", src_path.display())
+                })?;
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "preserving colliding session file {} as {}",
+                        src_path.display(),
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "could not allocate non-colliding filename for {}",
+        src_path.display()
+    )
+}
+
+fn files_equal(a: &Path, b: &Path) -> Result<bool> {
+    let meta_a = fs::metadata(a)?;
+    let meta_b = fs::metadata(b)?;
+    if meta_a.len() != meta_b.len() {
+        return Ok(false);
+    }
+    Ok(fs::read(a)? == fs::read(b)?)
 }

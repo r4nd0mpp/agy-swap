@@ -83,8 +83,9 @@ agy
 
 - **Store location:** `${XDG_DATA_HOME:-$HOME/.local/share}/agy-swap` (override with an absolute `AGY_SWAP_HOME`, mode `700`).
 - **Isolated credentials:** Each profile has its own `HOME` and XDG directories under `profiles/<alias>/`, with a mode `600` copy of its OAuth token. Managed launches point D-Bus at an unreachable address so `agy` reads only that profile's local token.
-- **Shared sessions:** Each profile links its `conversations`, `brain`, `annotations`, and `implicit` directories under `.gemini/antigravity-cli/` to `shared/antigravity-cli/`. Any pre-existing per-profile conversations are merged into the shared store automatically on first launch.
+- **Shared sessions (managed profiles):** Each isolated or saved profile links its `conversations`, `brain`, `annotations`, and `implicit` directories under `.gemini/antigravity-cli/` to `shared/antigravity-cli/`. Migration runs automatically under lock on the first managed `agy` invocation for that profile (including `agyswap list` or quota checks), preserving colliding files under `.migrated-<n>` suffixes and refusing to overwrite custom symlinks. Native (`command agy`) and legacy linked profiles keep their history in `~/.gemini/antigravity-cli/`.
 - **Keyring import:** `agyswap add` reads the active native sign-in over a local Unix D-Bus socket from the desktop Secret Service (`login` collection, falling back to `default`), or from `~/.gemini/antigravity-cli/antigravity-oauth-token` when Secret Service is absent.
+- **Disabled & legacy profiles:** To re-enable a disabled saved account, sign in to that account with `command agy` and run `agyswap add`. To bring a legacy isolated profile (enabled or disabled) into smart rotation, sign in to the same account with `command agy` and run `agyswap add` to create a rotation-eligible saved profile; the legacy isolated profile keeps its own alias and local data.
 - **Custom binary:** Set `AGY_SWAP_BIN` to point to a specific `agy` executable.
 
 ## Credits

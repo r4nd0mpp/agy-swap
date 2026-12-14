@@ -1764,6 +1764,125 @@ fn profiles_share_session_directories_while_keeping_credentials_isolated() {
     );
 }
 
+#[test]
+fn smart_auto_skips_alternate_when_shared_group_has_exhausted_window() {
+    let test = Fixture::new();
+    test.seed_legacy(&["depleted", "group-exhausted"], &[]);
+    test.success(&["smart", "auto"]);
+
+    let launch = test
+        .command()
+        .args(["shell-launch", "--"])
+        .env("QUOTA_EXHAUSTED", "depleted")
+        .output()
+        .unwrap();
+    assert_eq!(success(launch), "session depleted\n");
+    test.assert_active("depleted");
+}
+
+#[test]
+fn smart_switch_ranking_is_independent_of_scan_order() {
+    for order in [
+        &["basis-a", "cand-b", "cand-c"][..],
+        &["basis-a", "cand-c", "cand-b"][..],
+    ] {
+        let test = Fixture::new();
+        test.seed_legacy(order, &[]);
+        assert_eq!(
+            test.success(&["smart", "switch"]),
+            "Selected profile: cand-b\n"
+        );
+        test.assert_active("cand-b");
+    }
+}
+
+#[test]
+fn session_migration_preserves_colliding_files_and_rejects_symlinks() {
+    let test = Fixture::new();
+    let plain = test.plain_login_file();
+    write_login(&plain, "alice@example.invalid", "fixture-alice");
+    test.success(&["add"]);
+    write_login(&plain, "bob@example.invalid", "fixture-bob");
+    test.success(&["add"]);
+
+    let cli_dir = |name: &str| {
+        test.store()
+            .join("profiles")
+            .join(name)
+            .join("home/.gemini/antigravity-cli")
+    };
+    let p1_conv = cli_dir("account-1").join("conversations");
+    let p2_conv = cli_dir("account-2").join("conversations");
+    fs::create_dir_all(&p1_conv).unwrap();
+    fs::create_dir_all(&p2_conv).unwrap();
+    fs::write(p1_conv.join("same.db"), b"version-one").unwrap();
+    fs::write(p2_conv.join("same.db"), b"version-two").unwrap();
+    fs::write(p1_conv.join("dup.db"), b"identical").unwrap();
+    fs::write(p2_conv.join("dup.db"), b"identical").unwrap();
+
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-1\n");
+    test.success(&["use", "2"]);
+    assert_eq!(test.success(&["shell-launch", "--"]), "session account-2\n");
+
+    let shared_conv = test.store().join("shared/antigravity-cli/conversations");
+    assert_eq!(
+        fs::read(shared_conv.join("same.db")).unwrap(),
+        b"version-one"
+    );
+    assert_eq!(
+        fs::read(shared_conv.join("same.migrated-1.db")).unwrap(),
+        b"version-two"
+    );
+    assert_eq!(fs::read(shared_conv.join("dup.db")).unwrap(), b"identical");
+    assert!(!shared_conv.join("dup.migrated-1.db").exists());
+
+    let make_private_cli_dir = |name: &str| {
+        let profile = test.store().join("profiles").join(name);
+        for dir in [
+            profile.clone(),
+            profile.join("home"),
+            profile.join("home/.gemini"),
+            profile.join("home/.gemini/antigravity-cli"),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        profile.join("home/.gemini/antigravity-cli")
+    };
+
+    // Foreign top-level symlink is refused instead of silently replaced.
+    test.seed_legacy(&["custom-link"], &[]);
+    let custom_cli = make_private_cli_dir("custom-link");
+    let outside = test.0.path().join("outside-conv");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, custom_cli.join("conversations")).unwrap();
+    let failed = test
+        .command()
+        .args(["shell-launch", "--"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("refusing to replace existing symlink"),
+        "{stderr}"
+    );
+
+    // Nested symlink inside session dir is refused.
+    test.seed_legacy(&["nested-link"], &[]);
+    let nested_conv = make_private_cli_dir("nested-link").join("conversations");
+    fs::create_dir_all(&nested_conv).unwrap();
+    std::os::unix::fs::symlink(&outside, nested_conv.join("escape")).unwrap();
+    let failed = test
+        .command()
+        .args(["shell-launch", "--"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("refusing to migrate symlink"), "{stderr}");
+}
+
 const NATIVE: &str = r#"#!/bin/sh
 profile=${HOME%/home}
 profile=${profile##*/}
@@ -1856,6 +1975,22 @@ case "$1" in
         fi
         if [ "$profile" = pro-partial ]; then
             printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"weekly","window":"weekly","remaining_fraction":0.186},{"id":"gemini-5h","window":"5h","remaining_fraction":0.983}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0},{"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}\n'
+            exit
+        fi
+        if [ "$profile" = group-exhausted ]; then
+            printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"weekly","window":"weekly","remaining_fraction":0.5},{"id":"gemini-5h","window":"5h","remaining_fraction":0}]}]}}}\n'
+            exit
+        fi
+        if [ "$profile" = basis-a ]; then
+            printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Group X","buckets":[{"id":"x","window":"weekly","remaining_fraction":0.3}]},{"name":"Group Y","buckets":[{"id":"y","window":"weekly","remaining_fraction":0.9}]}]}}}\n'
+            exit
+        fi
+        if [ "$profile" = cand-b ]; then
+            printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Group X","buckets":[{"id":"x","window":"weekly","remaining_fraction":0.6}]}]}}}\n'
+            exit
+        fi
+        if [ "$profile" = cand-c ]; then
+            printf '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Group Y","buckets":[{"id":"y","window":"weekly","remaining_fraction":0.8}]}]}}}\n'
             exit
         fi
         if [ "$profile" = pro-full ]; then

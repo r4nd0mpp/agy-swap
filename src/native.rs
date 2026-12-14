@@ -164,7 +164,10 @@ fn command<'a>(store: &Store, profile: &'a Profile) -> Result<NativeCommand<'a>>
                     .context(NativeFailure::SavedSignIn)?,
             );
         }
-        store.link_shared_sessions(&directory)?;
+        if store.needs_shared_session_link(&directory)? {
+            let _migration_lock = lock_profile(&directory, name)?;
+            store.link_shared_sessions(&directory)?;
+        }
     }
 
     attach_session_lock(&mut native.command, lock, saved_login);
@@ -208,7 +211,7 @@ pub fn lock_profile(directory: &Path, name: &str) -> Result<File> {
     match fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(lock),
         Err(Errno::AGAIN | Errno::ACCESS) => {
-            bail!("profile {name:?} is busy with another agy invocation")
+            return Err(anyhow!(NativeFailure::Busy).context(format!("profile {name:?}")));
         }
         Err(error) => Err(error).context("locking agy profile"),
     }

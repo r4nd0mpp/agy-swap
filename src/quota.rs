@@ -398,10 +398,10 @@ pub fn smart_switch(store: &Store) -> Result<()> {
         switch_quota(store, current, deadline)
     };
     let current_measured = baseline.is_some();
-    let mut best: Option<(&Profile, Quota)> = baseline
+    let mut best: Option<(&Profile, f64)> = baseline
         .as_ref()
         .filter(|quota| current.rotation_eligible() && quota.usable > 0.0)
-        .map(|quota| (current, quota.clone()));
+        .map(|quota| (current, quota.usable));
 
     for profile in registry
         .profiles()
@@ -418,36 +418,37 @@ pub fn smart_switch(store: &Store) -> Result<()> {
         if quota.usable == 0.0 {
             continue;
         }
-        if let Some(baseline) = &baseline
-            && !baseline.comparable(&quota)
-        {
-            ensure!(
-                current_measured,
-                "cannot compare quota because the selected profile could not report and the measured profiles have different quota bucket IDs"
-            );
-            eprintln!(
-                "agyswap: skipping {:?} because its quota bucket IDs differ from {:?}.",
-                profile.name, current.name
-            );
-            continue;
-        }
-        let candidate_beats_best = match &best {
-            None => baseline
-                .as_ref()
-                .map_or(true, |base| quota.shared_minimum(base).unwrap_or(0.0) > 0.0),
-            Some((_, best_quota)) => {
-                let candidate_score = quota.shared_minimum(best_quota).unwrap_or(quota.usable);
-                let best_score = best_quota
-                    .shared_minimum(&quota)
-                    .unwrap_or(best_quota.usable);
-                candidate_score > 0.0 && candidate_score > best_score
+        if let Some(base) = &baseline {
+            let (Some(base_shared), Some(candidate_shared)) = (
+                base.shared_effective_minimum(&quota),
+                quota.shared_effective_minimum(base),
+            ) else {
+                ensure!(
+                    current_measured,
+                    "cannot compare quota because the selected profile could not report and the measured profiles have different quota bucket IDs"
+                );
+                eprintln!(
+                    "agyswap: skipping {:?} because its quota bucket IDs differ from {:?}.",
+                    profile.name, current.name
+                );
+                continue;
+            };
+            if candidate_shared == 0.0 {
+                continue;
             }
-        };
-        if baseline.is_none() {
-            baseline = Some(quota.clone());
-        }
-        if candidate_beats_best {
-            best = Some((profile, quota));
+            if current_measured && current.rotation_eligible() && candidate_shared <= base_shared {
+                continue;
+            }
+            if best.is_none_or(|(best_profile, best_score)| {
+                (current_measured && best_profile.name == current.name)
+                    || candidate_shared > best_score
+            }) {
+                best = Some((profile, candidate_shared));
+            }
+        } else {
+            let score = quota.usable;
+            baseline = Some(quota);
+            best = Some((profile, score));
         }
     }
 
@@ -524,8 +525,8 @@ fn decide<'a>(
             }
         };
         let (Some(active_shared), Some(candidate_shared)) = (
-            active.shared_minimum(&candidate),
-            candidate.shared_minimum(&active),
+            active.shared_effective_minimum(&candidate),
+            candidate.shared_effective_minimum(&active),
         ) else {
             eprintln!(
                 "agyswap: skipping {:?} because its quota bucket IDs differ from {:?}",
@@ -569,21 +570,19 @@ fn fetch(store: &Store, profile: &Profile, deadline: Instant) -> Result<Quota> {
 
 #[derive(Clone)]
 struct Quota {
-    buckets: HashMap<String, f64>,
+    // Maps each enabled bucket ID to the minimum remaining fraction across
+    // all enabled buckets in its containing model group.
+    group_effective: HashMap<String, f64>,
     minimum: f64,
     usable: f64,
 }
 
 impl Quota {
-    fn comparable(&self, other: &Self) -> bool {
-        self.buckets.keys().any(|id| other.buckets.contains_key(id))
-    }
-
-    fn shared_minimum(&self, other: &Self) -> Option<f64> {
+    fn shared_effective_minimum(&self, other: &Self) -> Option<f64> {
         let mut minimum: Option<f64> = None;
-        for (id, &remaining) in &self.buckets {
-            if other.buckets.contains_key(id) {
-                minimum = Some(minimum.map_or(remaining, |current| current.min(remaining)));
+        for (id, &effective) in &self.group_effective {
+            if other.group_effective.contains_key(id) {
+                minimum = Some(minimum.map_or(effective, |current| current.min(effective)));
             }
         }
         minimum
@@ -649,10 +648,11 @@ fn parse_usage(bytes: &[u8]) -> Result<Usage> {
 }
 
 fn parse_quota(bytes: &[u8]) -> Result<Quota> {
-    let mut buckets = HashMap::new();
+    let mut group_effective = HashMap::new();
     let mut minimum = 1.0_f64;
     let mut usable = 0.0_f64;
     for group in parse_usage(bytes)?.groups {
+        let mut group_ids = Vec::new();
         let mut group_min: Option<f64> = None;
         for bucket in group.buckets {
             if bucket.disabled {
@@ -668,21 +668,24 @@ fn parse_quota(bytes: &[u8]) -> Result<Quota> {
             })?;
             minimum = minimum.min(remaining);
             group_min = Some(group_min.map_or(remaining, |current| current.min(remaining)));
-            ensure!(
-                buckets.insert(id, remaining).is_none(),
-                "agy usage returned duplicate bucket IDs"
-            );
+            group_ids.push(id);
         }
         if let Some(group_min) = group_min {
             usable = usable.max(group_min);
+            for id in group_ids {
+                ensure!(
+                    group_effective.insert(id, group_min).is_none(),
+                    "agy usage returned duplicate bucket IDs"
+                );
+            }
         }
     }
     ensure!(
-        !buckets.is_empty(),
+        !group_effective.is_empty(),
         "agy usage returned no measured quota buckets"
     );
     Ok(Quota {
-        buckets,
+        group_effective,
         minimum,
         usable,
     })
