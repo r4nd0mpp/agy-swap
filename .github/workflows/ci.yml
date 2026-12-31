@@ -27,3 +27,5 @@ jobs:
           sh -n install.sh
           sh -n tests/install.sh
           sh tests/install.sh
+      - name: Test uv launcher
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
