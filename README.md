@@ -9,9 +9,9 @@ Requires Linux (`bash`, `zsh`, or `fish`) and [`agy` 1.5.22+](https://antigravit
 **With `uv` (isolated tool environment):**
 
 ```sh
-uv tool install git+https://github.com/r4nd0mpp/agy-swap.git
+uv tool install https://github.com/r4nd0mpp/agy-swap/archive/refs/heads/main.tar.gz
 # or run without installing:
-uvx --from git+https://github.com/r4nd0mpp/agy-swap.git agyswap list
+uvx --from https://github.com/r4nd0mpp/agy-swap/archive/refs/heads/main.tar.gz agyswap list
 ```
 
 **With the standalone installer (also configures the `agy` shell wrapper):**
