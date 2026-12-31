@@ -4,7 +4,13 @@ Switch between multiple Google accounts in **Google Antigravity CLI (`agy`)** on
 
 ## Install
 
-Requires Linux (`zsh` or `bash`), [`agy` 1.5.22+](https://antigravity.google/docs/install?tab=cli), and Rust `1.89+`.
+Requires Linux (`bash`, `zsh`, or `fish`) and [`agy` 1.5.22+](https://antigravity.google/docs/install?tab=cli). No Rust toolchain required — the installer downloads the verified prebuilt binary (and automatically installs Rust via `rustup` if building from source).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/r4nd0mpp/agy-swap/main/install.sh | sh
+```
+
+Or from a cloned repository:
 
 ```sh
 git clone https://github.com/r4nd0mpp/agy-swap.git
@@ -12,7 +18,7 @@ cd agy-swap
 ./install.sh
 ```
 
-Reopen your terminal once to load the `agy` wrapper.
+Set `AGY_SWAP_FROM_SOURCE=1` to force a local source build. Reopen your terminal once to load the `agy` wrapper.
 
 ## Quick Start
 
@@ -47,6 +53,6 @@ agy                    # Launch agy normally
 
 - **Only the account changes:** OAuth tokens are isolated per profile; conversations, brain, settings, MCP config, and onboarding state are shared under `${XDG_DATA_HOME:-$HOME/.local/share}/agy-swap/shared/`.
 - **Native bypass:** Use `command agy` anytime to open native `agy` directly (e.g. to sign in before `agyswap add`). `agy install` and `agy update` always pass straight through.
-- **Uninstall shell wrapper:** Remove the `# >>> agyswap shell integration >>>` block from `~/.zshrc` or `~/.bashrc` and open a new shell.
+- **Uninstall shell wrapper:** Remove the `# >>> agyswap shell integration >>>` block from `~/.zshrc`, `~/.bashrc`, or `~/.config/fish/config.fish` and open a new shell.
 
 Inspired by [realiti4/claude-swap](https://github.com/realiti4/claude-swap).

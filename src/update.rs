@@ -55,6 +55,7 @@ pub fn run(check_only: bool, force: bool) -> Result<()> {
     );
 
     let status = Command::new("sh")
+        .env("AGY_SWAP_FROM_SOURCE", "1")
         .arg(&installer)
         .status()
         .context("running install.sh to install updated agyswap")?;

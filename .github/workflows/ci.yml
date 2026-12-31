@@ -15,7 +15,7 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y acl bash dbus-daemon zsh
+          sudo apt-get install -y acl bash dbus-daemon fish zsh
           rustup toolchain install 1.89.0 --profile minimal
           rustup component add rustfmt --toolchain stable
       - name: Check Rust formatting
