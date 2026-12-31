@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 _GITHUB_RELEASES = "https://github.com/r4nd0mpp/agy-swap/releases"
 
