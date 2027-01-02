@@ -385,7 +385,7 @@ fn remove_reports_committed_rows_when_registry_directory_cannot_be_synced() {
 }
 
 #[test]
-fn plain_fallback_respects_a_running_legacy_linked_session() {
+fn plain_fallback_allows_concurrent_sessions() {
     let test = Fixture::new();
     test.seed_legacy(&["default"], &[]);
     fs::write(
@@ -407,21 +407,20 @@ fn plain_fallback_respects_a_running_legacy_linked_session() {
     assert_eq!(ready, "ready\n");
 
     test.remove("1", "default");
-    let busy = test.command().args(["shell-launch", "--"]).output();
+    assert_eq!(test.success(&["shell-launch", "--"]), "session plain\n");
     drop(linked.stdin.take());
     assert!(linked.wait().unwrap().success());
-    let busy = busy.unwrap();
-    assert!(!busy.status.success());
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("busy with another agy invocation"));
     assert_eq!(test.success(&["shell-launch", "--"]), "session plain\n");
-    assert_eq!(test.take_native_calls(), "run plain\nrun plain\n");
+    assert_eq!(
+        test.take_native_calls(),
+        "run plain\nrun plain\nrun plain\n"
+    );
 }
 
 #[test]
 fn shell_launch_uses_saved_selection_without_quota_checks() {
     let test = Fixture::new();
     assert_eq!(test.success(&["shell-launch", "--"]), "session plain\n");
-    assert!(test.store().join("linked-session.lock").is_file());
 
     test.seed_legacy(&["alpha", "beta"], &[]);
     for (number, name) in [("2", "beta"), ("1", "alpha")] {
@@ -640,7 +639,7 @@ fn case_distinct_profiles_preserve_separate_local_data() {
 }
 
 #[test]
-fn active_native_session_blocks_only_its_own_profile() {
+fn active_native_session_allows_concurrent_sessions_and_blocks_mutations() {
     let test = Fixture::new();
     test.seed_legacy(&["alpha", "beta"], &[]);
     let mut child = test
@@ -656,22 +655,76 @@ fn active_native_session_blocks_only_its_own_profile() {
         .unwrap();
     assert_eq!(ready, "ready\n");
 
-    let busy = test
+    // Concurrent sessions and quota checks on the same profile succeed.
+    assert_eq!(test.success(&["shell-launch", "--"]), "session alpha\n");
+    let listing = test.success(&["list"]);
+    assert!(listing.contains("1: alpha (active)\n  └ 7d:  10% reset time unavailable\n"));
+    assert!(listing.contains("2: beta\n  └ 7d:  70% reset time unavailable\n"));
+
+    // Even if a running session atomically replaces a shared config file,
+    // launching another session on the same profile still succeeds.
+    let alpha_settings = test
+        .store()
+        .join("profiles/alpha/home/.gemini/antigravity-cli/settings.json");
+    fs::write(&alpha_settings, r#"{"colorScheme":"dark"}"#).unwrap();
+    assert_eq!(test.success(&["shell-launch", "--"]), "session alpha\n");
+
+    // Mutating an active profile (rename) is blocked, while another profile is unaffected.
+    let busy_rename = test
+        .command()
+        .args(["rename", "1", "alpha-new"])
+        .output()
+        .unwrap();
+    assert!(!busy_rename.status.success());
+    assert!(
+        String::from_utf8_lossy(&busy_rename.stderr).contains("busy with another agy invocation")
+    );
+    assert_eq!(
+        test.success(&["rename", "2", "beta-new"]),
+        "Renamed profile \"beta\" to \"beta-new\".\n"
+    );
+
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+
+    // Once no sessions are active, mutation succeeds and shared config files re-link cleanly.
+    assert_eq!(test.success(&["shell-launch", "--"]), "session alpha\n");
+    assert!(
+        fs::symlink_metadata(&alpha_settings)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        test.success(&["rename", "1", "alpha-new"]),
+        "Renamed profile \"alpha\" to \"alpha-new\".\n"
+    );
+
+    // An exclusive lock on a profile (as held by `add` or `rename`) blocks launches
+    // and quota checks on that profile only.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(test.store().join("profiles/alpha-new/session.lock"))
+        .unwrap();
+    rustix::fs::fcntl_lock(
+        &lock_file,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
+    let blocked = test
         .command()
         .args(["shell-launch", "--"])
         .output()
         .unwrap();
-    assert!(!busy.status.success());
-    assert!(String::from_utf8_lossy(&busy.stderr).contains("busy with another agy invocation"));
-    let listing = test.success(&["list"]);
-    assert!(listing.contains("busy with another agy invocation"));
-    assert!(listing.contains("2: beta\n  └ 7d:  70% reset time unavailable\n"));
-    assert_eq!(test.success(&["switch", "2"]), "Selected profile: beta\n");
-    assert_eq!(test.success(&["shell-launch", "--"]), "session beta\n");
-    drop(child.stdin.take());
-    assert!(child.wait().unwrap().success());
-    test.success(&["use", "1"]);
-    assert_eq!(test.success(&["shell-launch", "--"]), "session alpha\n");
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("busy with another agy invocation"));
+    let blocked_listing = test.success(&["list"]);
+    assert!(blocked_listing.contains("busy with another agy invocation"));
+    assert!(blocked_listing.contains("2: beta-new\n  └ 7d:  90% reset time unavailable\n"));
+    drop(lock_file);
+
+    assert_eq!(test.success(&["shell-launch", "--"]), "session alpha-new\n");
 }
 
 #[test]
@@ -692,14 +745,18 @@ fn native_descendant_does_not_keep_profile_busy() {
     assert_eq!(line, "ready\n");
     assert!(native.wait().unwrap().success());
 
-    let launch = test
+    // Exclusive profile mutation succeeds even while the forked descendant is alive.
+    let renamed = test
         .command()
-        .args(["shell-launch", "--"])
+        .args(["rename", "1", "alpha-renamed"])
         .output()
         .unwrap();
     fs::write(release, b"").unwrap();
     assert_eq!(stdout.read_line(&mut line).unwrap(), 0);
-    assert_eq!(success(launch), "session alpha\n");
+    assert_eq!(
+        success(renamed),
+        "Renamed profile \"alpha\" to \"alpha-renamed\".\n"
+    );
 }
 
 #[test]
@@ -1365,19 +1422,18 @@ fn smart_auto_rotates_in_registration_order_and_stops_at_first_eligible_profile(
         &["disabled"],
     );
     test.success(&["use", "5"]);
-    let mut busy = test
-        .command()
-        .args(["shell-launch", "--", "hold"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut ready = String::new();
-    BufReader::new(busy.stdout.take().unwrap())
-        .read_line(&mut ready)
-        .unwrap();
-    assert_eq!(ready, "ready\n");
+    assert_eq!(test.success(&["shell-launch", "--"]), "session busy\n");
     assert_eq!(test.take_native_calls(), "run busy\n");
+    let busy_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(test.store().join("profiles/busy/session.lock"))
+        .unwrap();
+    rustix::fs::fcntl_lock(
+        &busy_lock,
+        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+    )
+    .unwrap();
     test.success(&["switch", "3"]);
     test.success(&["smart", "auto"]);
 
@@ -1406,8 +1462,7 @@ fn smart_auto_rotates_in_registration_order_and_stops_at_first_eligible_profile(
         "usage alpha\nusage failed\nusage gamma\nusage unmeasured\nusage depleted\nusage beta\nrun beta\n"
     );
 
-    drop(busy.stdin.take());
-    assert!(busy.wait().unwrap().success());
+    drop(busy_lock);
 }
 
 #[test]
@@ -1627,11 +1682,14 @@ fn killing_preflight_releases_the_profile_lock() {
     loop {
         let output = test
             .command()
-            .args(["shell-launch", "--"])
+            .args(["rename", "1", "alpha-renamed"])
             .output()
             .unwrap();
         if output.status.success() {
-            assert_eq!(success(output), "session alpha\n");
+            assert_eq!(
+                success(output),
+                "Renamed profile \"alpha\" to \"alpha-renamed\".\n"
+            );
             break;
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1642,7 +1700,11 @@ fn killing_preflight_releases_the_profile_lock() {
         assert!(Instant::now() < deadline, "profile lock stayed busy");
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(test.take_native_calls(), "usage alpha\nrun alpha\n");
+    assert_eq!(
+        test.success(&["shell-launch", "--"]),
+        "session alpha-renamed\n"
+    );
+    assert_eq!(test.take_native_calls(), "usage alpha\nrun alpha-renamed\n");
 }
 
 #[test]

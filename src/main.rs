@@ -195,7 +195,7 @@ fn execute(cli: Cli) -> Result<ExitCode> {
             if let Some(name) = registry.active() {
                 native::run(&store, registry.resolve(Some(name))?, args)?;
             } else {
-                native::run_plain(&store, args)?;
+                native::run_plain(args)?;
             }
         }
         Action::Rm { number } => {

@@ -653,12 +653,7 @@ impl Store {
         File::open(&self.root)?.sync_all()
     }
 
-    pub fn linked_session_lock_path(&self) -> Result<PathBuf> {
-        private_dir(&self.root)?;
-        Ok(self.root.join("linked-session.lock"))
-    }
-
-    pub fn needs_shared_session_link(&self, profile_dir: &Path) -> Result<bool> {
+    pub fn needs_shared_dir_link(&self, profile_dir: &Path) -> Result<bool> {
         let shared_root = self.root.join("shared");
         let shared_cli = shared_root.join("antigravity-cli");
         let shared_config = shared_root.join("gemini-config");
@@ -673,6 +668,15 @@ impl Store {
                 return Ok(true);
             }
         }
+        Ok(false)
+    }
+
+    pub fn needs_shared_session_link(&self, profile_dir: &Path) -> Result<bool> {
+        if self.needs_shared_dir_link(profile_dir)? {
+            return Ok(true);
+        }
+        let shared_cli = self.root.join("shared/antigravity-cli");
+        let profile_cli = profile_dir.join("home/.gemini/antigravity-cli");
         let native_cli = native_gemini_cli_dir();
         for name in SHARED_CLI_FILES {
             let target = shared_cli.join(name);

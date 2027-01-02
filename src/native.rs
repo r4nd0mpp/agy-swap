@@ -149,38 +149,52 @@ fn command<'a>(store: &Store, profile: &'a Profile) -> Result<NativeCommand<'a>>
         ProfileSource::Isolated | ProfileSource::Saved { .. } => Some(store.profile_dir(name)?),
         ProfileSource::Linked => None,
     };
-    let lock_path = match &directory {
-        Some(directory) => directory.join("session.lock"),
-        None => store.linked_session_lock_path()?,
+    let Some(directory) = directory else {
+        return Ok(native);
     };
-    let lock = open_session_lock(&lock_path)
-        .with_context(|| format!("opening lock for profile {name:?}"))?;
     let mut saved_login = None;
-    if let Some(directory) = directory {
-        isolate(&mut native.command, &directory, name)?;
-        if let ProfileSource::Saved { email } = &profile.source {
-            saved_login = Some(
-                SavedLogin::validate(&directory.join("home"), email)
-                    .context(NativeFailure::SavedSignIn)?,
-            );
-        }
-        if store.needs_shared_session_link(&directory)? {
-            let _migration_lock = lock_profile(&directory, name)?;
-            store.link_shared_sessions(&directory)?;
+    isolate(&mut native.command, &directory, name)?;
+    if let ProfileSource::Saved { email } = &profile.source {
+        saved_login = Some(
+            SavedLogin::validate(&directory.join("home"), email)
+                .context(NativeFailure::SavedSignIn)?,
+        );
+    }
+    if store.needs_shared_session_link(&directory)? {
+        match lock_profile(&directory, name) {
+            Ok(_migration_lock) => {
+                store.link_shared_sessions(&directory)?;
+            }
+            Err(error)
+                if error
+                    .downcast_ref::<NativeFailure>()
+                    .is_some_and(|failure| matches!(failure, NativeFailure::Busy))
+                    && !store.needs_shared_dir_link(&directory)? =>
+            {
+                // Another agy session on this profile is active and may have
+                // atomically replaced a shared config file (e.g. settings.json).
+                // Shared directories are already linked, so defer re-linking
+                // the file until no sessions are active on this profile.
+            }
+            Err(error) => return Err(error),
         }
     }
 
+    let lock = open_session_lock(&directory.join("session.lock"))
+        .with_context(|| format!("opening lock for profile {name:?}"))?;
     attach_session_lock(&mut native.command, lock, saved_login);
     Ok(native)
 }
 
 fn attach_session_lock(command: &mut Command, lock: File, saved_login: Option<SavedLogin>) {
     // SAFETY: The hook uses async-signal-safe filesystem calls and converts
-    // raw errno values without allocating. The lock stays open through exec
-    // and belongs to agy. Its children cannot inherit the lock.
+    // raw errno values without allocating. The shared lock stays open through
+    // exec and belongs to agy, allowing concurrent agy sessions on the same
+    // profile while blocking mutating operations like `add` or `rename`. Its
+    // children cannot inherit the lock.
     unsafe {
         command.pre_exec(move || {
-            fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+            fcntl_lock(&lock, FlockOperation::NonBlockingLockShared).map_err(|error| {
                 // Reserve EBUSY for contention so an exec permission error
                 // (EACCES) still gets its original diagnostic.
                 io::Error::from(match error {
@@ -198,6 +212,7 @@ fn attach_session_lock(command: &mut Command, lock: File, saved_login: Option<Sa
 
 fn open_session_lock(path: &Path) -> io::Result<File> {
     OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
@@ -259,11 +274,8 @@ pub fn run(store: &Store, profile: &Profile, args: Vec<OsString>) -> Result<()> 
     native.exec()
 }
 
-pub fn run_plain(store: &Store, args: Vec<OsString>) -> Result<()> {
-    let lock = open_session_lock(&store.linked_session_lock_path()?)
-        .context("opening session lock for plain agy")?;
+pub fn run_plain(args: Vec<OsString>) -> Result<()> {
     let mut native = NativeCommand::new("plain agy");
-    attach_session_lock(&mut native.command, lock, None);
     native.command.args(args);
     native.exec()
 }
